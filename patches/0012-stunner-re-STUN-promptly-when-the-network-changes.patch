@@ -1,0 +1,172 @@
+From 97ea9b4b59bcb3561522e549a54ee6cbd53b1316 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sat, 12 Dec 2026 18:57:08 +0000
+Subject: [PATCH 12/12] stunner: re-STUN promptly when the network changes
+
+Like tailscaled's ReSTUN on link change: subscribe to netmon and, when this
+node's (non-tailnet, non-loopback) addresses or default-route interfaces
+change, STUN again 2s after the last such change (debounced, so a PPPoE
+redial's burst of events gives one probe). Previously the new public
+mapping was only found on the next 20s tick. Route-only churn, e.g. tailnet
+routes on our own TUN, doesn't trigger it.
+---
+ crates/ts_runtime/src/stunner.rs | 108 ++++++++++++++++++++++++++++++-
+ 1 file changed, 106 insertions(+), 2 deletions(-)
+
+diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
+index 433d938..d45a108 100644
+--- a/crates/ts_runtime/src/stunner.rs
++++ b/crates/ts_runtime/src/stunner.rs
+@@ -1,5 +1,7 @@
+ use std::{
+-    net::SocketAddr,
++    collections::BTreeSet,
++    net::{IpAddr, SocketAddr},
++    sync::Arc,
+     time::{Duration, Instant},
+ };
+ 
+@@ -12,16 +14,70 @@ use ts_derp::IpUsage;
+ use ts_netcheck::stun::TransactionId;
+ use zerocopy::IntoBytes;
+ 
+-use crate::{dataplane::IncomingStunMsg, direct::DirectActor, env::Env, kv};
++use crate::{dataplane::IncomingStunMsg, direct::DirectActor, env::Env, kv, netmon};
+ 
+ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
+ 
++/// Wait this long after the last relevant network change before re-STUNing, so a burst of
++/// netmon events (e.g. a PPPoE redial bringing up addresses and routes) yields one probe.
++const NET_CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
++
+ /// Actor that sends STUN requests to DERP servers to get this node's public IPv4.
++///
++/// Probes every 20s, when the DERP map first arrives, and (like tailscaled's ReSTUN on link
++/// change) shortly after this node's addresses or default-route interfaces change.
+ pub struct Stunner {
+     env: Env,
+     servers: Vec<SocketAddr>,
++    /// What of the netmon state matters for our public mapping (see [`net_key`]).
++    net_key: Option<NetKey>,
++    /// Bumped on every relevant change; a debounce timer only fires for the latest one.
++    net_gen: u64,
++}
++
++/// Non-tailnet, non-loopback addresses of up interfaces, plus the default-route interfaces.
++/// Route churn (e.g. tailnet routes on our own TUN) doesn't change this.
++#[derive(Debug, PartialEq, Eq)]
++struct NetKey {
++    addrs: BTreeSet<IpAddr>,
++    default_routes: (
++        Option<ts_netmon::InterfaceId>,
++        Option<ts_netmon::InterfaceId>,
++    ),
++}
++
++fn net_key(state: &netmon::State) -> NetKey {
++    let tailnet_v4 = ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::new(100, 64, 0, 0), 10);
++    let tailnet_v6 = ipnet::Ipv6Net::new_assert(
++        std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0),
++        48,
++    );
++
++    let addrs = state
++        .up_addrs()
++        .map(|(_, net)| net.addr())
++        .filter(|ip| {
++            !ip.is_loopback()
++                && match ip {
++                    IpAddr::V4(v4) => !tailnet_v4.contains(v4),
++                    IpAddr::V6(v6) => !tailnet_v6.contains(v6),
++                }
++        })
++        .collect();
++
++    NetKey {
++        addrs,
++        default_routes: (
++            state.default_route_interface_v4.clone(),
++            state.default_route_interface_v6.clone(),
++        ),
++    }
+ }
+ 
++/// Debounce timer for a network change: STUN if no newer change arrived meanwhile.
++#[derive(Copy, Clone)]
++struct NetSettled(u64);
++
+ impl Stunner {
+     #[tracing::instrument(skip_all, fields(n_server = self.servers.len()), level = "trace")]
+     async fn try_stun(&self) {
+@@ -83,6 +139,7 @@ impl kameo::Actor for Stunner {
+ 
+     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+         env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
++        env.subscribe::<Arc<netmon::State>>(&slf).await?;
+ 
+         env.scheduler
+             .tell(
+@@ -100,6 +157,8 @@ impl kameo::Actor for Stunner {
+         Ok(Self {
+             env,
+             servers: vec![],
++            net_key: None,
++            net_gen: 0,
+         })
+     }
+ }
+@@ -112,6 +171,51 @@ impl Message<Tick> for Stunner {
+     }
+ }
+ 
++impl Message<Arc<netmon::State>> for Stunner {
++    type Reply = ();
++
++    async fn handle(&mut self, msg: Arc<netmon::State>, ctx: &mut Context<Self, Self::Reply>) {
++        let key = net_key(&msg);
++        if self.net_key.as_ref() == Some(&key) {
++            return;
++        }
++
++        // The first state is just startup; the DERP map arrival triggers the first probe.
++        let first = self.net_key.is_none();
++        tracing::debug!(addrs = ?key.addrs, first, "network changed");
++        self.net_key = Some(key);
++        if first {
++            return;
++        }
++
++        self.net_gen += 1;
++        let generation = self.net_gen;
++        let slf = ctx.actor_ref().downgrade();
++        tokio::spawn(async move {
++            tokio::time::sleep(NET_CHANGE_DEBOUNCE).await;
++            if let Some(slf) = slf.upgrade() {
++                let _ = slf.tell(NetSettled(generation)).await;
++            }
++        });
++    }
++}
++
++impl Message<NetSettled> for Stunner {
++    type Reply = ();
++
++    async fn handle(
++        &mut self,
++        NetSettled(generation): NetSettled,
++        _ctx: &mut Context<Self, Self::Reply>,
++    ) {
++        if generation != self.net_gen {
++            return;
++        }
++        tracing::debug!("network settled, re-stunning");
++        self.try_stun().await;
++    }
++}
++
+ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
+     type Reply = ();
+ 
+-- 
+2.43.0
+

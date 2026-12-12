@@ -188,6 +188,15 @@ return view.extend({
 			_('数字（默认 52，带策略规则）或 main（不加策略规则）。'));
 		o.placeholder = '52';
 
+		o = s.taboption('advanced', form.Value, 'port', _('直连 UDP 端口'),
+			_('IPv4 和 IPv6 共用，默认 41641（与官方 tailscaled 相同），0 表示随机。端口被占用时自动改用随机端口。'));
+		o.datatype = 'port';
+		o.placeholder = '41641';
+
+		o = s.taboption('advanced', form.Flag, 'open_port', _('在 wan 放行直连端口'),
+			_('在 wan 区域放行上面的 UDP 端口（IPv4 和 IPv6），让对端能直接连进来。端口为 0 时不生效。'));
+		o.default = '1';
+
 		o = s.taboption('advanced', form.ListValue, 'log_level', _('日志级别'));
 		[ 'error', 'warn', 'info', 'debug', 'trace' ].forEach(function(l) { o.value(l); });
 		o.default = 'info';

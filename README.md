@@ -31,8 +31,6 @@
 - 编译配置：`opt-level=z`、`lto`、`codegen-units=1`、`panic=unwind`。用 `unwind` 而不用 `abort`，是为了让单个 actor 的 panic 由框架接住并重启，而不是让整个进程退出；代价是压缩后多约 0.5 MB。
 - 放进固件编译：把 `openwrt/tsrsd/` 放到 `package/` 下，在 menuconfig 里选 Network → VPN → tsrsd。
 
-从 tsrsd 0.1.0-r4 起，IPv4 公网映射探测优先使用 `stun.miwifi.com:3478/UDP`。域名解析或探测失败时，会继续尝试控制服务器下发的 STUN 列表。小米仅用于 STUN，DERP 中继仍由控制服务器配置。
-
 ## 在路由器上使用
 
 ```sh
@@ -61,6 +59,9 @@ logread -e tsrsd
   - `--resolve HOST`：测试域名解析。
   - `--ip-cmd`：指定用哪个 `ip` 程序。
   - `--fwmark`：自定义 socket 标记值。
+  - `--port`：直连 UDP 端口，IPv4 和 IPv6 共用（IPv6 socket 设了 `IPV6_V6ONLY`），默认 41641，与 tailscaled 相同；0 表示随机，端口被占用时自动改用随机端口。
+- 直连端口放行（0.1.0-r5 起）：UCI `port`（默认 `41641`）和 `open_port`（默认 `1`）。启用时 init 脚本写 `/usr/share/nftables.d/chain-pre/input_wan/90-tsrsd-port.nft`，在 wan 区域放行这个 UDP 端口（IPv4 和 IPv6），内容变了才重载防火墙；关闭 tsrsd、关掉 `open_port` 或端口设为 0 时删除。IPv6 没有 NAT，不放行的话对端主动发来的 disco 会被 wan 的 input 策略丢掉。
+- STUN 只用控制服务器下发的 DERP 列表（0.1.0-r4 的小米 STUN 补丁已撤掉，避免和 DERP 看到的映射不一致）。除了每 20 秒一次，本机地址或默认路由接口变化（例如 PPPoE 重拨）后约 2 秒也会重新 STUN。
 
 ## 31.1 已切换到 tsrsd（2026-12-06）
 
@@ -147,7 +148,8 @@ logread -e tsrsd
 
 ## 已知限制和后续
 
-- 不支持：MagicDNS、出口节点、Tailscale SSH、Taildrop、自动换 key（这个节点要在控制台关掉 key 过期）、端口映射。
+- 不支持：MagicDNS、出口节点、Tailscale SSH、Taildrop、自动换 key（这个节点要在控制台关掉 key 过期）、端口映射（UPnP/NAT-PMP/PCP）、netcheck（多区域 STUN 判断硬 NAT）。
+- 卸载包不会删除 init 脚本生成的 SNAT 和直连端口规则文件，卸载前先在 LuCI 关闭"启用"，或手动删掉这两个文件再重载防火墙。
 - 包过滤没有连接状态跟踪：回程流量也需要 ACL 放行（31.1 本来就是 `NoStatefulFiltering=true`）。
 - 断网后恢复约 50 秒，Go 一般 10 到 20 秒。空闲保活已经解决了"空闲后首包慢"，但断网后重新探测的节奏还可以继续优化。
 - armv7 目标默认关闭了 NEON（Rust 的 musleabihf 目标是 `-neon`），而加密代码目前在 armv7 上也没有 NEON 实现。

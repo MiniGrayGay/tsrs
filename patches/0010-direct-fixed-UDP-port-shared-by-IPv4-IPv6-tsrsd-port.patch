@@ -1,0 +1,271 @@
+From 78c939c16bb6e5eeaa6f2bceb8fe60db4c6ae3f5 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sat, 12 Dec 2026 18:57:08 +0000
+Subject: [PATCH 10/12] direct: fixed UDP port shared by IPv4/IPv6 (tsrsd
+ --port, default 41641)
+
+Like tailscaled's magicsock: bind udp4 and udp6 to the same configured port
+(the v6 socket is IPV6_V6ONLY so both can share it), falling back to a random
+port if it's taken. A fixed port lets the firewall open it on wan; with :0 the
+port changed on every start and differed between v4 and v6.
+
+New config: tailscale::Config::udp_port / ts_runtime::Config::udp_port
+(default 0 = random, upstream behaviour); tsrsd --port (default 41641).
+---
+ crates/ts_runtime/src/direct.rs      | 32 ++++++++++---
+ crates/ts_runtime/src/lib.rs         |  5 +-
+ crates/tsrsd/src/main.rs             |  6 +++
+ crates/utils/ts_util/src/sockmark.rs | 70 ++++++++++++++++++++++++++++
+ src/config/mod.rs                    |  5 ++
+ src/lib.rs                           |  1 +
+ 6 files changed, 111 insertions(+), 8 deletions(-)
+
+diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
+index 684c66d..44429d8 100644
+--- a/crates/ts_runtime/src/direct.rs
++++ b/crates/ts_runtime/src/direct.rs
+@@ -3,7 +3,8 @@
+ //! This is an involved wrapper around a [`UdpSocket`] to make it function as an underlay transport.
+ //! Technically, it's actually two sockets, an IPv4 and an IPv6 (if available). Both are bound
+ //! to the unspecified address for their network type (`0.0.0.0` or `::`), and the socket to use to
+-//! send a packet is determined by its address type.
++//! send a packet is determined by its address type. Like tailscaled, both use the same configured
++//! port (the IPv6 socket is `IPV6_V6ONLY`), falling back to a random port if it's taken.
+ //!
+ //! The primary function of this actor is just to bridge UDP tx/rx to its dataplane queues. But
+ //! also, because it's the actor that holds the UDP socket(s) (and hence knows the ports each is
+@@ -94,24 +95,41 @@ impl DirectActor {
+     }
+ }
+ 
++/// Bind `ip:port`; if `port` is set but can't be bound (e.g. taken), fall back to a random port.
++fn bind_direct(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
++    match ts_util::sockmark::udp_bind_v6only(SocketAddr::new(ip, port)) {
++        Ok(s) => Ok(s),
++        Err(e) if port != 0 => {
++            tracing::warn!(%ip, port, error = %e, "can't bind direct udp port, using a random one");
++            ts_util::sockmark::udp_bind_v6only(SocketAddr::new(ip, 0))
++        }
++        Err(e) => Err(e),
++    }
++}
++
+ impl kameo::Actor for DirectActor {
+-    type Args = Env;
++    /// Bus env and the UDP port to bind (0 = random).
++    type Args = (Env, u16);
+     type Error = crate::Error;
+ 
+-    async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
++    async fn on_start((env, port): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+         let (id, rx, tx) = env
+             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
+             .await?;
+ 
+-        let sock4 = ts_util::sockmark::udp_bind("0.0.0.0:0").await.unwrap();
++        let sock4 = bind_direct(Ipv4Addr::UNSPECIFIED.into(), port).unwrap();
+         let sock4 = Arc::new(sock4);
+-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
++        let port4 = sock4.local_addr().unwrap().port();
++        tracing::info!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+ 
+         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
+ 
+-        let sock6 = ts_util::sockmark::udp_bind("[::]:0").await.ok().map(Arc::new);
++        // Same port as IPv4 when possible, so one firewall rule covers both.
++        let sock6 = bind_direct(Ipv6Addr::UNSPECIFIED.into(), port4)
++            .ok()
++            .map(Arc::new);
+         if let Some(sock6) = sock6.as_ref() {
+-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
++            tracing::info!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
+         } else {
+             tracing::debug!("could not bind ipv6 direct");
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index cb91385..061e547 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -117,6 +117,9 @@ pub struct Config {
+     pub raw_packets: bool,
+     /// Keep direct paths to peers that advertise subnet routes alive while idle (L3 site links).
+     pub keepalive_subnet_routers: bool,
++    /// UDP port for direct traffic, shared by IPv4 and IPv6 (0 = random; falls back to random
++    /// if taken).
++    pub udp_port: u16,
+ }
+ 
+ impl kameo::Actor for Runtime {
+@@ -162,7 +165,7 @@ impl kameo::Actor for Runtime {
+         disco::Disco::supervise(&slf, env.clone()).spawn().await;
+ 
+         Multiderp::supervise(&slf, env.clone()).spawn().await;
+-        direct::DirectActor::supervise(&slf, env.clone())
++        direct::DirectActor::supervise(&slf, (env.clone(), config.udp_port))
+             .spawn()
+             .await;
+ 
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 990b188..5022db9 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -40,6 +40,8 @@ usage: tsrsd --state FILE [options]
+   --resolve HOST            resolve HOST with the configured DNS and exit (diagnostics)
+   --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
+   --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
++  --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
++                            like tailscaled; 0 = random). Falls back to random if taken
+   --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
+                             marked packets bypass tailnet routes (prevents routing loops)
+   --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
+@@ -65,6 +67,7 @@ struct Args {
+     ip_cmd: String,
+     resolve: Option<String>,
+     threads: usize,
++    port: u16,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -86,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
+         ip_cmd: "ip".into(),
+         resolve: None,
+         threads: 1,
++        port: 41641,
+     };
+ 
+     while let Some(flag) = it.next() {
+@@ -124,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
+             }
+             "--ip-cmd" => a.ip_cmd = val("--ip-cmd")?,
+             "--resolve" => a.resolve = Some(val("--resolve")?),
++            "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
+             "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
+             "--fwmark" => {
+                 let v = val("--fwmark")?;
+@@ -349,6 +354,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     config.advertise_routes = args.advertise.clone();
+     config.raw_packets = true;
+     config.keepalive_subnet_routers = args.keepalive;
++    config.udp_port = args.port;
+ 
+     let dev = Arc::new(Device::new(&config, args.auth_key.clone()).await?);
+ 
+diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
+index dfc00d9..c63a188 100644
+--- a/crates/utils/ts_util/src/sockmark.rs
++++ b/crates/utils/ts_util/src/sockmark.rs
+@@ -238,6 +238,76 @@ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
+     Ok(sock)
+ }
+ 
++/// Like [`udp_bind`], but an IPv6 address gets an IPv6-only socket (`IPV6_V6ONLY`), so an IPv4
++/// socket can share the same port number (as tailscaled's udp4/udp6 sockets do).
++#[cfg(target_os = "linux")]
++pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
++    use std::os::fd::FromRawFd;
++
++    let SocketAddr::V6(a6) = addr else {
++        let sock = std::net::UdpSocket::bind(addr)?;
++        sock.set_nonblocking(true)?;
++        let sock = UdpSocket::from_std(sock)?;
++        apply(&sock)?;
++        return Ok(sock);
++    };
++
++    // SAFETY: plain socket(2); the fd is owned by `sock` right after.
++    let fd = unsafe {
++        libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0)
++    };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: fd is a fresh, valid socket we own.
++    let sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
++
++    let one: libc::c_int = 1;
++    // SAFETY: valid fd, pointer/len describe a live c_int.
++    let rc = unsafe {
++        libc::setsockopt(
++            fd,
++            libc::IPPROTO_IPV6,
++            libc::IPV6_V6ONLY,
++            (&raw const one).cast(),
++            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
++        )
++    };
++    if rc != 0 {
++        return Err(io::Error::last_os_error());
++    }
++
++    // SAFETY: zeroed sockaddr_in6 is valid; fields filled below.
++    let mut sa: libc::sockaddr_in6 = unsafe { core::mem::zeroed() };
++    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
++    sa.sin6_port = a6.port().to_be();
++    sa.sin6_addr.s6_addr = a6.ip().octets();
++    sa.sin6_scope_id = a6.scope_id();
++    // SAFETY: valid fd; pointer/len describe a live sockaddr_in6.
++    let rc = unsafe {
++        libc::bind(
++            fd,
++            (&raw const sa).cast(),
++            core::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
++        )
++    };
++    if rc != 0 {
++        return Err(io::Error::last_os_error());
++    }
++
++    let sock = UdpSocket::from_std(sock)?;
++    apply(&sock)?;
++    Ok(sock)
++}
++
++/// Like [`udp_bind`] (no `IPV6_V6ONLY` control off Linux).
++#[cfg(not(target_os = "linux"))]
++pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
++    let sock = std::net::UdpSocket::bind(addr)?;
++    sock.set_nonblocking(true)?;
++    UdpSocket::from_std(sock)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 3d5e053..ec4c4c7 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -68,6 +68,10 @@ pub struct Config {
+     /// (light disco ping every 20s once a direct path exists), so the first packet after an idle
+     /// period doesn't wait for DERP and rediscovery. Useful for always-on L3 site links.
+     pub keepalive_subnet_routers: bool,
++
++    /// UDP port for direct (peer-to-peer) traffic, shared by the IPv4 and IPv6 sockets.
++    /// 0 picks a random port. If the port is taken, a random one is used instead.
++    pub udp_port: u16,
+ }
+ 
+ impl Config {
+@@ -206,6 +210,7 @@ impl Default for Config {
+             advertise_routes: vec![],
+             raw_packets: false,
+             keepalive_subnet_routers: false,
++            udp_port: 0,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 051db11..a967e03 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -208,6 +208,7 @@ impl Device {
+             keys,
+             raw_packets: config.raw_packets,
+             keepalive_subnet_routers: config.keepalive_subnet_routers,
++            udp_port: config.udp_port,
+         });
+ 
+         rt.wait_for_startup_result()
+-- 
+2.43.0
+

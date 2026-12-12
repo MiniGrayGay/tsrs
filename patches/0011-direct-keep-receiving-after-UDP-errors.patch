@@ -1,0 +1,116 @@
+From 7b676fe74c33f89f88f268b7e060d4a2fd53fec5 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sat, 12 Dec 2026 18:57:08 +0000
+Subject: [PATCH 11/12] direct: keep receiving after UDP errors
+
+udp_rx used try_unfold, so the first receive error ended the stream; the
+Finished branch only logged, leaving direct receive dead (DERP only) until
+restart, and errors outside the 'acceptable' list panicked the actor.
+
+Now the stream never ends: errors are yielded as items (packets read before
+the error are delivered first) and receiving resumes after a backoff of
+10ms doubling to 1s while errors repeat. All receive errors are non-fatal.
+If the stream ever does finish, the actor stops so its supervisor restarts it.
+---
+ crates/ts_runtime/src/direct.rs | 53 +++++++++++++++++++++------------
+ 1 file changed, 34 insertions(+), 19 deletions(-)
+
+diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
+index 44429d8..48a033e 100644
+--- a/crates/ts_runtime/src/direct.rs
++++ b/crates/ts_runtime/src/direct.rs
+@@ -181,31 +181,43 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
+     // Receive buffer continuously reused for incoming packets.
+     let buf = vec![0u8; REQUIRED_CAPACITY];
+ 
+-    futures_util::stream::try_unfold((sock, buf), async |(sock, mut buf)| {
++    // This stream never ends: a receive error is reported as an item and receiving continues
++    // after a short backoff (doubling while errors repeat, capped at 1s). With `try_unfold` one
++    // error ended the stream for good, so direct receive died until restart and everything fell
++    // back to DERP.
++    futures_util::stream::unfold((sock, buf, 0u32), async |(sock, mut buf, errs)| {
++        if errs > 0 {
++            let ms = 10u64 << (errs - 1).min(7);
++            tokio::time::sleep(core::time::Duration::from_millis(ms.min(1000))).await;
++        }
++
+         let mut v = vec![];
+ 
+         // Batch receive: wait until any packets are available from the socket, then try
+         // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
+-        {
++        let res = {
+             let sock = sock.borrow();
+-            sock.readable().await?;
+-
+-            loop {
+-                let (n, who) = match sock.try_recv_from(&mut buf) {
+-                    Ok((n, who)) => (n, who),
+-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+-                        break;
++            match sock.readable().await {
++                Err(e) => Err(e),
++                Ok(()) => loop {
++                    match sock.try_recv_from(&mut buf) {
++                        Ok((n, who)) => v.push((who, PacketMut::from(&buf[..n]))),
++                        Err(e) if e.kind() == ErrorKind::WouldBlock => break Ok(()),
++                        Err(e) => break Err(e),
+                     }
+-                    Err(e) => return Err(e),
+-                };
+-
+-                v.push((who, PacketMut::from(&buf[..n])));
++                },
+             }
+         };
+ 
+         tracing::trace!(n_pkts = v.len(), "udp rx batch");
+ 
+-        Ok(Some((v.into_iter().into_group_map(), (sock, buf))))
++        // Deliver what was read before an error; report the error on its own if nothing was.
++        let (item, errs) = match res {
++            Err(e) if v.is_empty() => (Err(e), errs.saturating_add(1)),
++            _ => (Ok(v.into_iter().into_group_map()), 0),
++        };
++
++        Some((item, (sock, buf, errs)))
+     })
+     .map(UdpRx)
+ }
+@@ -398,12 +410,15 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
+     async fn handle(
+         &mut self,
+         msg: StreamMessage<UdpRx, (), ()>,
+-        _ctx: &mut Context<Self, Self::Reply>,
++        ctx: &mut Context<Self, Self::Reply>,
+     ) {
+         let msg = match msg {
+             StreamMessage::Next(msg) => msg.0,
+             StreamMessage::Finished(_) => {
+-                tracing::warn!("udp rx stream shut down, closing");
++                // `udp_rx` never ends; if it somehow does, restart the actor (fresh sockets)
++                // rather than silently lose direct receive.
++                tracing::error!("udp rx stream ended unexpectedly, restarting direct transport");
++                ctx.stop();
+                 return;
+             }
+             _ => return,
+@@ -424,12 +439,12 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
+                         .unwrap();
+                 }
+             }
++            // Never fatal: `udp_rx` backs off and keeps receiving.
+             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
+-                tracing::error!(error = %e, "udp receive error");
++                tracing::debug!(error = %e, "udp receive error (transient)");
+             }
+             Err(e) => {
+-                tracing::error!(error = %e, "unrecoverable error, die");
+-                panic!()
++                tracing::warn!(error = %e, "udp receive error, retrying");
+             }
+         }
+     }
+-- 
+2.43.0
+
