@@ -1,0 +1,39 @@
+#!/bin/sh
+# Status of tsrsd as JSON, for luci-app-tsrsd.
+. /usr/share/libubox/jshn.sh
+
+TUN=$(uci -q get tsrsd.main.tun); [ -n "$TUN" ] || TUN=tsrs0
+TABLE=$(uci -q get tsrsd.main.table); [ -n "$TABLE" ] || TABLE=52
+PID=$(pidof tsrsd | awk '{print $1}')
+TMP=$(mktemp)
+
+json_init
+json_add_boolean running "$([ -n "$PID" ] && echo 1 || echo 0)"
+json_add_string pid "$PID"
+json_add_string tun "$TUN"
+json_add_string ipv4 "$(ip -4 -o addr show dev "$TUN" 2>/dev/null | awk '{print $4; exit}')"
+json_add_string ipv6 "$(ip -6 -o addr show dev "$TUN" scope global 2>/dev/null | awk '{print $4; exit}')"
+json_add_boolean tailscaled_running "$(pidof tailscaled >/dev/null && echo 1 || echo 0)"
+
+# Log lines of the current tsrsd process only.
+if [ -n "$PID" ]; then
+	logread -e "tsrsd\[$PID\]" 2>/dev/null | tail -n 300 > "$TMP"
+else
+	logread -e tsrsd 2>/dev/null | tail -n 300 > "$TMP"
+fi
+# Interactive login: last URL printed while not yet authorized.
+json_add_boolean authorized "$(grep -q 'tsrsd: authorized' "$TMP" && echo 1 || echo 0)"
+json_add_string login_url "$(grep 'not authorized' "$TMP" | sed -n 's/.*url=\(https\?:\/\/[^ ]*\).*/\1/p' | tail -n 1)"
+
+json_add_array log
+tail -n 25 "$TMP" | sed 's/^.*tsrsd\[[0-9]*\]: //' > "$TMP.l"
+while IFS= read -r line; do json_add_string "" "$line"; done < "$TMP.l"
+json_close_array
+
+json_add_array routes
+ip route show table "$TABLE" 2>/dev/null > "$TMP.r"
+while IFS= read -r line; do json_add_string "" "$line"; done < "$TMP.r"
+json_close_array
+
+rm -f "$TMP" "$TMP.l" "$TMP.r"
+json_dump

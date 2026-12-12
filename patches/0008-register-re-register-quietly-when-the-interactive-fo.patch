@@ -1,0 +1,106 @@
+From 0d0b622280f2543b40f3dfd61d8b93e0bedda862 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 17:13:46 +0800
+Subject: [PATCH 8/8] register: re-register quietly when the interactive
+ follow-up URL is consumed; tsrsd: default hostname = system hostname
+
+- approving an interactive login while the follow-up long-poll is pending makes control answer
+  'auth path not found' (the URL is single use); previously logged as an ERROR and recovered only
+  via the actor restart/backoff path. Now AuthFollowupGone -> register again without the URL.
+- without --hostname, use /proc/sys/kernel/hostname like tailscaled (control otherwise names the
+  node 'node-N').
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ .../ts_control/src/client/register.rs              | 14 +++++++++++++-
+ crates/ts_runtime/src/control_runner.rs            |  8 ++++++++
+ crates/tsrsd/src/main.rs                           |  8 +++++++-
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/crates/control_plane/ts_control/src/client/register.rs b/crates/control_plane/ts_control/src/client/register.rs
+index eec713a..460107d 100644
+--- a/crates/control_plane/ts_control/src/client/register.rs
++++ b/crates/control_plane/ts_control/src/client/register.rs
+@@ -22,6 +22,11 @@ pub enum RegistrationError {
+     #[error("Network error")]
+     NetworkError,
+ 
++    /// The interactive-login follow-up URL is no longer valid (used or expired); register again
++    /// without it.
++    #[error("interactive auth follow-up no longer valid")]
++    AuthFollowupGone,
++
+     /// An internal error occurred.
+     #[error("error during registration: {0}")]
+     Internal(InternalErrorKind),
+@@ -92,7 +97,7 @@ impl From<RegistrationError> for crate::Error {
+             RegistrationError::Internal(k) => {
+                 crate::Error::Internal(k.into(), crate::Operation::Registration)
+             }
+-            RegistrationError::NetworkError => {
++            RegistrationError::NetworkError | RegistrationError::AuthFollowupGone => {
+                 crate::Error::NetworkError(crate::Operation::Registration)
+             }
+         }
+@@ -125,6 +130,7 @@ pub async fn register(
+     http2_conn: &Http2<BytesBody>,
+ ) -> Result<(), RegistrationError> {
+     let node_public_key = node_keystate.node_keys.public;
++    let is_followup = followup.is_some();
+     let network_lock_public_key = node_keystate.network_lock_keys.public;
+ 
+     let register_req = RegisterRequest {
+@@ -178,6 +184,12 @@ pub async fn register(
+         let mut body = response.collect_bytes().await.unwrap_or_default();
+         body.truncate(512);
+         let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
++        if is_followup && body.contains("auth path not found") {
++            // The interactive-login follow-up URL is single use: once the user approves (or it
++            // expires), polling it again yields this. Not an error -- the caller re-registers.
++            tracing::debug!(%body, %status, "interactive auth follow-up consumed");
++            return Err(RegistrationError::AuthFollowupGone);
++        }
+         tracing::error!(%body, %status, "registration failed");
+ 
+         return Err(RegistrationError::Internal(InternalErrorKind::Http));
+diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
+index 077d9db..6e88e7f 100644
+--- a/crates/ts_runtime/src/control_runner.rs
++++ b/crates/ts_runtime/src/control_runner.rs
+@@ -158,6 +158,14 @@ impl kameo::Actor for ControlRunner {
+                         )
+                         .await;
+ 
++                        if let Err(RegistrationError::AuthFollowupGone) = result {
++                            // Approved (or expired) while we were waiting on the follow-up URL:
++                            // register again without it; this either succeeds or yields a new URL.
++                            tracing::info!("interactive login completed or expired, re-registering");
++                            followup = None;
++                            continue;
++                        }
++
+                         if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
+                             tracing::warn!(auth_url = %u, "machine not authorized");
+                             followup = Some(u.clone());
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 18443b0..990b188 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -338,7 +338,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     if let Some(u) = &args.control_url {
+         config.control_server_url = u.clone();
+     }
+-    config.requested_hostname = args.hostname.clone();
++    // Like tailscaled: default to the system hostname (otherwise control names it "node-N").
++    config.requested_hostname = args.hostname.clone().or_else(|| {
++        std::fs::read_to_string("/proc/sys/kernel/hostname")
++            .ok()
++            .map(|h| h.trim().to_owned())
++            .filter(|h| !h.is_empty() && h != "(none)")
++    });
+     config.client_name = Some("tsrsd".into());
+     config.advertise_routes = args.advertise.clone();
+     config.raw_packets = true;
+-- 
+2.56.1
+

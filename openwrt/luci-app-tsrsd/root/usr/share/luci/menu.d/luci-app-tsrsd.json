@@ -1,0 +1,14 @@
+{
+	"admin/services/tsrsd": {
+		"title": "Tailscale (tsrsd)",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "tsrsd"
+		},
+		"depends": {
+			"acl": [ "luci-app-tsrsd" ],
+			"uci": { "tsrsd": true }
+		}
+	}
+}

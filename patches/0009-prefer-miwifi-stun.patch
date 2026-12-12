@@ -1,0 +1,33 @@
+From: tsrs-proto <tsrs-proto@localhost>
+Subject: [PATCH] runtime/stun: prefer MiWiFi for IPv4 address discovery
+
+diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
+index 433d938..cd3e100 100644
+--- a/crates/ts_runtime/src/stunner.rs
++++ b/crates/ts_runtime/src/stunner.rs
+@@ -30,14 +30,23 @@ impl Stunner {
+             return;
+         }
+ 
+-        for &server in &self.servers {
++        let preferred = tokio::time::timeout(
++            Duration::from_secs(3),
++            ts_util::sockmark::resolve("stun.miwifi.com", 3478),
++        )
++        .await
++        .ok()
++        .and_then(Result::ok)
++        .and_then(|addrs| addrs.into_iter().find(SocketAddr::is_ipv4));
++
++        for server in preferred.into_iter().chain(self.servers.iter().copied()) {
+             if let Ok(Some(x)) =
+                 tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)).await
+             {
+                 // The XOR-MAPPED-ADDRESS may come back IPv4-mapped (`::ffff:a.b.c.d`) when the
+                 // socket is dual-stack; advertise it as plain IPv4 so peers can use it.
+                 let x = SocketAddr::new(x.ip().to_canonical(), x.port());
+-                tracing::debug!(stun_addr = %x);
++                tracing::debug!(%server, stun_addr = %x);
+ 
+                 self.env
+                     .publish(StunAddress {

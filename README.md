@@ -1,0 +1,157 @@
+# tsrsd: tailscale-rs 子网路由器原型（ImmortalWrt 包）
+
+把官方 [tailscale-rs](https://github.com/tailscale/tailscale-rs)（Rust 版的 tsnet，上游不支持子网路由和内核 TUN）改造成一个使用内核 TUN 的三层子网路由守护进程，用来在 31.1 这类内存小的路由器上替换 Go 版 tailscaled。
+
+- 基线：tailscale-rs `ba4cd06`（2026-12-03）加 `patches/000*.patch`，kameo 0.21.1 打上 `patches/kameo-0.21.1-forward-fix.diff`。
+- 状态：**原型**。实验环境和开发板上的三层测试全部通过（见下文）。还没上过真实的 31.1。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `patches/` | 对 tailscale-rs 和 kameo 的补丁 |
+| `build.sh` | 从零拉源码、打补丁、交叉编译出静态 musl 程序，放到 `openwrt/tsrsd/prebuilt/` |
+| `pack-luci-apk.sh` | 打 `luci-app-tsrsd`（noarch）。可以传一个 key 文件作为参数，打出输入框预填 key 的测试版，文件名带 `TESTKEY`，不要外传 |
+| `openwrt/luci-app-tsrsd/` | LuCI 界面，位置在"服务 → Tailscale (tsrsd)"：<br>• 运行状态：tailnet 地址、路由表、日志；没登录时显示登录链接按钮<br>• 配置：登录方式（Auth key / 登录链接）、发布的子网、接收对端子网、高级选项<br>• 启动、停止、重启<br>• "重新登录…"：备份旧身份后重新注册 |
+| `pack-apk.sh` | 不经过 OpenWrt 编译系统，直接打出 25.12 的 apk（未签名，安装时加 `--allow-untrusted`） |
+| `openwrt/tsrsd/` | OpenWrt/ImmortalWrt 包：Makefile、procd init 脚本、UCI 配置、用于建立 fw4 区域的 uci-defaults |
+| `dist/` | 已打好的 apk：`aarch64_cortex-a53`（filogic，31.1 用这个）、`aarch64_generic`（armsr，测试用） |
+| `lab/` | 实验环境（netns 加 Headscale）和测试脚本 |
+| `android/` | 车机（GS5，Android 4.4.2，i.MX6）用的启停脚本 `tsrsd-car.sh` 和接入说明 `README-car.md` |
+
+## 构建
+
+```sh
+./build.sh aarch64                     # 输出 openwrt/tsrsd/prebuilt/tsrsd-aarch64（约 8 MB，xz 压缩后约 2.8 MB）
+./pack-apk.sh aarch64 aarch64_cortex-a53
+```
+
+- 依赖：rustup/cargo、zig（编译 aws-lc 的 C 代码）、clang 和 ld.lld（链接器）。
+- 必须用 lld 链接：它会执行 rustc 为 aarch64 传入的 `--fix-cortex-a53-843419`（Cortex-A53 勘误修正）。zig 的链接器不支持这个参数。
+- 编译配置：`opt-level=z`、`lto`、`codegen-units=1`、`panic=unwind`。用 `unwind` 而不用 `abort`，是为了让单个 actor 的 panic 由框架接住并重启，而不是让整个进程退出；代价是压缩后多约 0.5 MB。
+- 放进固件编译：把 `openwrt/tsrsd/` 放到 `package/` 下，在 menuconfig 里选 Network → VPN → tsrsd。
+
+从 tsrsd 0.1.0-r4 起，IPv4 公网映射探测优先使用 `stun.miwifi.com:3478/UDP`。域名解析或探测失败时，会继续尝试控制服务器下发的 STUN 列表。小米仅用于 STUN，DERP 中继仍由控制服务器配置。
+
+## 在路由器上使用
+
+```sh
+apk add --allow-untrusted tsrsd-0.1.0-r1-aarch64_cortex-a53.apk   # 依赖 kmod-tun 和 ip-full
+uci set tsrsd.main.enabled=1
+uci set tsrsd.main.auth_key='tskey-...'            # 只在首次登录时需要，之后可以清空
+uci add_list tsrsd.main.advertise_routes='192.168.31.0/24'
+uci commit tsrsd && /etc/init.d/firewall restart && /etc/init.d/tsrsd restart
+logread -e tsrsd
+```
+
+- 安装时 uci-defaults 会新建 fw4 区域 `tailscale`（设备 `tsrs0`，input/forward 均 ACCEPT，打开 mtu_fix），以及 lan↔tailscale 的转发。tsrsd 自己不改防火墙。
+- 默认 TUN 设备名是 `tsrs0`，可以和现有的 Go tailscaled（`tailscale0`）同时存在，方便平滑迁移。
+- 路由：tailnet 网段和对端子网写在表 52。策略规则和 tailscaled 一致：
+  - `5210 fwmark 0x80000 → main`
+  - `5230 main suppress_prefixlength 0`
+  - `5250 fwmark unreachable`
+  - `5270 → 52`
+
+  tsrsd 自己的底层 socket（连控制服务器、DERP、STUN/disco、WireGuard）都打上 `SO_MARK 0x80000`，所以不会被路由回隧道。
+- 内核不支持 `suppress_prefixlength`（低于 3.12，例如车机）或者用的是 busybox `ip` 时，会自动降级：在表 52 里给本地网段加 `throw` 路由，fwmark 防回环照常生效。带标记的包遇到"不可达"时，改用"表 53 里放一条 `unreachable default`"实现，不用 `unreachable` 规则动作，因为 busybox 不支持。
+- `--table main`：不加任何策略规则，路由直接写进主表。没有 fwmark 防护，不要同时开 accept-routes。一般用不上，默认的降级方案就够了。
+- 其他参数：
+  - `--no-keepalive`：关闭对子网路由器对端的空闲保活。
+  - `--dns`：指定 DNS 服务器。没有 `/etc/resolv.conf` 时会自动读安卓的 `getprop`。
+  - `--resolve HOST`：测试域名解析。
+  - `--ip-cmd`：指定用哪个 `ip` 程序。
+  - `--fwmark`：自定义 socket 标记值。
+
+## 31.1 已切换到 tsrsd（2026-12-06）
+
+- 包：`tsrsd` 0.1.0-r2 和 `luci-app-tsrsd` 0.1.0-r2；Go 版 tailscale 已停止并关闭开机自启。
+- 新节点 100.74.137.104，发布 `192.168.31.0/24`。与 .222 之间通过公网 IPv6 直连。tsrsd 的 RSS 约 7.7 MB，系统可用内存从约 29 MB 涨到 135 MB。
+- 回滚：在 LuCI 取消勾选"启用"，然后启动 tailscale 并打开它的开机自启。切换前的备份在 `/root/tsrsd-switch-backup-*`。
+- 链接登录在开发板容器里完整验证过：切换登录方式后 key 输入框隐藏、UCI 里的 key 被清除；点"重新登录"后出现注册链接，批准后自动连上并分到新地址。
+
+## 测试结果（2026-12-06）
+
+### 实验环境：`lab/setup.sh`、`run-sites.sh`、`test-l3.sh`、`test-resilience.sh`
+
+拓扑：
+- Headscale 0.29.8（带内置 DERP 和 STUN）跑在本机。
+- site B：Go tailscaled，有公网地址，相当于 .222，LAN 10.216.0.0/21。
+- site A：tsrsd，在 NAT 后面，相当于 31.1，LAN 10.31.0.0/24。
+- phone：Go tailscaled，在另一个 NAT 后面，开 accept-routes。
+
+`test-l3.sh`：**18/18 通过**：
+- 两边 LAN 互通（ping 和 TCP 双向），不做 SNAT（对端看到的是原始源地址）。
+- 从 tailnet 通过 TCP 访问路由器本身；IPv6 tailnet 地址。
+- phone 能访问两边的子网。
+- 1280 MTU 下 PMTUD 正常。
+- 空闲时隧道没有回环流量。
+
+另外单独验证过：
+- 从状态文件重启（不用 auth key，IP 不变）。
+- 对端路由动态增删。
+
+`test-resilience.sh`：
+- Headscale（控制服务器加 DERP）宕机期间，已建立的直连不中断（10/10）；重启后 14 秒恢复。
+- 断网 60 秒后，约 50 秒恢复。
+- 断网 5 分钟后，约 52 秒恢复。
+
+路径：
+- site A ↔ site B：穿过 NAT 直连。
+- site A ↔ phone（两边都在 Linux masquerade 后面）：走 DERP 中继。同一位置换成 Go tailscaled 也一样走中继，说明这是这种 NAT 的特性，不是 tsrsd 的问题。
+
+### 开发板（Orange Pi 5，RK3588，Debian）
+
+- arm64 静态程序直接跑，作为子网路由器（10.32.0.0/24）连入实验环境：
+  - 经 DERP 的 iperf3 约 40 Mbit/s，受两段真实链路限制。
+  - 内存：空闲约 9 MB RSS，满载约 23 MB。
+
+### ImmortalWrt 25.12.1 aarch64 容器（在开发板上，`lab/owrt-test.sh`，有 procd、fw4、netifd）：**18/18 通过**
+
+- apk 安装成功，uci-defaults 建好 fw4 区域，fw4 规则里有 tsrs0，开机自启。
+- 进程由 procd 管理；logread 里能看到登录成功，日志里没有 ANSI 颜色码。
+- 容器 LAN 与实验环境两个 LAN 都互通。
+- `kill -9` 后 procd 自动拉起，流量恢复。
+- `stop` 后 tsrs0 和策略规则都清理干净。
+- 清空 auth key 后重启，tailnet IP 不变。
+- `uci reload` 能让新的 advertise_routes 生效。
+- 内存：**RSS 7.2 MB，其中匿名内存 1.2 MB**。
+
+### 真实 tailnet（官方控制服务器，开发板上的隔离网络命名空间，2026-12-06）
+
+- 两种登录方式都通过：用 auth key（临时节点），以及用登录链接（`login.tailscale.com/a/...`）。从状态文件重启后不需要重新登录。
+- 子网路由两个方向都通过：访问 31.1、.222 的局域网；从 tailnet 访问 tsrsd 发布的 10.32.1.0/24（需要在控制台批准）。
+- 直连：
+  - 与 31.1 走局域网直连，约 2 ms。
+  - 与 .222 穿过 31.1 那边的运营商 NAT 直连，约 26 ms。
+- 吞吐与 31.1 上的 Go tailscale 持平（46.4 对比 45.0 Mbit/s，受上行带宽限制）。
+- **空闲保活**：路由器之间默认开启。空闲 240 秒后的首包：
+  - 开启保活：31.1 是 70 ms 后立即降到 1.3 ms；.222 是 62 ms 后立即降到 28 ms。首包多出的约一个往返时间是 WireGuard 会话重新握手。
+  - 不开保活：31.1 是 352 ms；.222 是 1.2 秒，之后还要好几个包才恢复。
+- armv7 版：用车机原样的 busybox `ip` 在开发板上原生运行，登录、路由、双向访问都正常，RSS 约 9 MB。详见 `android/README-car.md`。
+
+## 原型期间发现并修复的问题
+
+1. **kameo 0.21.1**：`forward`/`try_forward` 在目标邮箱满了或 actor 已停止时，会把类型 downcast 错，然后 `unwrap()` 直接 panic（`error.rs:305`）。在开发板和实验环境里都导致过进程崩溃；已加回归测试 `crates/ts_runtime/tests/kameo_forward.rs`。
+2. **控制服务器连不上时**，ControlRunner 的 `on_start` 直接失败，5 次重启额度在 1 毫秒内耗尽，之后 runtime 永久失去控制连接。已改为带退避的重试。
+3. **DERP**：
+   - 连接失败后 runner 不再重连（参考 linyiru/tailscale-rs@9922d68，#439）。
+   - 一个服务器都连不上时，`connect().unwrap()` 会 panic。
+   - TLS 拨号出错也会 panic。
+4. **netmon**：几个初始 netlink dump 并发跑在同一个 socket 上，触发 `EBUSY`（#485，已在 x86_64 上复现）。改为依次执行。
+5. **STUN** 返回的地址是 IPv4 映射成的 IPv6 形式（`::ffff:a.b.c.d`），已改为规范的 IPv4。
+7. **路径探测**：
+   - 每轮探测结束只在"从无到有"时发布最佳路径，导致直连失效后不会回落到 DERP。
+   - 刚恢复流量的那一轮，把"空闲期间没有探测结果"误当成"路径已断"，造成约 1 秒的延迟尖峰。
+   - 第一轮探测要等 5 秒才发布结果，现在收到第一个 pong 就立即发布。
+6. **路由回环**：发往对端端点的 disco/WireGuard 包，如果目标地址落在已接收的子网路由里，会被路由回 TUN，形成约 9000 包/秒的放大。已改成和 tailscaled 一样的 fwmark 绕行方案。
+
+## 已知限制和后续
+
+- 不支持：MagicDNS、出口节点、Tailscale SSH、Taildrop、自动换 key（这个节点要在控制台关掉 key 过期）、端口映射。
+- 包过滤没有连接状态跟踪：回程流量也需要 ACL 放行（31.1 本来就是 `NoStatefulFiltering=true`）。
+- 断网后恢复约 50 秒，Go 一般 10 到 20 秒。空闲保活已经解决了"空闲后首包慢"，但断网后重新探测的节奏还可以继续优化。
+- armv7 目标默认关闭了 NEON（Rust 的 musleabihf 目标是 `-neon`），而加密代码目前在 armv7 上也没有 NEON 实现。
+- 车机上还没实际跑过（见 `android/README-car.md` 末尾的待验证项）。
+- 大流量时 RSS 会涨到约 23 MB，因为数据通道是无界队列，可以改成有界并加背压。
+- apk 未签名；正式使用应放进你自己的固件编译，或者用你的 key 签名。
+- 上游 tailscale-rs 每月都有不兼容变更，而且目前不接收外部 PR，这些补丁需要自己维护。

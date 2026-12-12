@@ -1,0 +1,74 @@
+--- a/vendor/kameo/src/request/ask.rs
++++ b/vendor/kameo/src/request/ask.rs
+@@ -265,12 +265,26 @@
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
++        // The signal carries `M` and the boxed reply sender separately, so failed sends must be
++        // unpacked by hand: the generic `From` impls would downcast to `(M, ReplySender)` and
++        // panic.
+         match self.mailbox_timeout.into() {
+             Some(timeout) => {
+-                tx.send_timeout(signal, timeout).await?;
++                tx.send_timeout(signal, timeout)
++                    .await
++                    .map_err(|err| match err {
++                        tokio::sync::mpsc::error::SendTimeoutError::Timeout(s) => {
++                            SendError::Timeout(Some(forward_parts::<A, M, _>(s)))
++                        }
++                        tokio::sync::mpsc::error::SendTimeoutError::Closed(s) => {
++                            SendError::ActorNotRunning(forward_parts::<A, M, _>(s))
++                        }
++                    })?;
+             }
+             None => {
+-                tx.send(signal).await?;
++                tx.send(signal)
++                    .await
++                    .map_err(|err| SendError::ActorNotRunning(forward_parts::<A, M, _>(err.0)))?;
+             }
+         }
+ 
+@@ -278,6 +292,26 @@
+     }
+ }
+ 
++/// Recovers the message and reply sender from a forwarded `Signal::Message` that couldn't be
++/// delivered.
++fn forward_parts<A, M, R>(signal: Signal<A>) -> (M, ReplySender<R>)
++where
++    A: Actor,
++    M: 'static,
++{
++    match signal {
++        Signal::Message { message, reply, .. } => {
++            let msg = match message.as_any().downcast::<M>() {
++                Ok(msg) => *msg,
++                Err(_) => unreachable!("forwarded signal holds the forwarded message type"),
++            };
++            let reply = reply.expect("forwarded signal carries a reply sender");
++            (msg, ReplySender::new(reply))
++        }
++        _ => unreachable!("forwarded signal is a message"),
++    }
++}
++
+ impl<A, M> AskRequest<'_, A, M, WithoutRequestTimeout, WithoutRequestTimeout>
+ where
+     A: Actor + Message<M>,
+@@ -304,7 +338,14 @@
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.try_send(signal)?;
++        tx.try_send(signal).map_err(|err| match err {
++            tokio::sync::mpsc::error::TrySendError::Full(s) => {
++                SendError::MailboxFull(forward_parts::<A, M, _>(s))
++            }
++            tokio::sync::mpsc::error::TrySendError::Closed(s) => {
++                SendError::ActorNotRunning(forward_parts::<A, M, _>(s))
++            }
++        })?;
+ 
+         Ok(())
+     }

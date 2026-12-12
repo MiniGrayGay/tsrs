@@ -1,0 +1,103 @@
+From bfef134ebecd5ee9593dba0059bfca105cd9731b Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 16:16:19 +0800
+Subject: [PATCH 7/8] tsrsd: --threads N (tokio multi-thread runtime, default
+ 1)
+
+Lab (x86): 1 thread 1357/1546 Mbit/s at 78-87% of a core; 4 threads 1905/1812 Mbit/s at 133-159%;
+binary size unchanged (+864 B aarch64); +0.2-0.4 MB RSS per extra worker. Crypto stays in the single
+dataplane actor, so the gain is limited and CPU per Mbit rises; keep 1 for <=50 Mbit/s uplinks.
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ crates/tsrsd/Cargo.toml  |  2 +-
+ crates/tsrsd/src/main.rs | 26 +++++++++++++++++++++++---
+ 2 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/crates/tsrsd/Cargo.toml b/crates/tsrsd/Cargo.toml
+index 859b907..bc55cec 100644
+--- a/crates/tsrsd/Cargo.toml
++++ b/crates/tsrsd/Cargo.toml
+@@ -12,6 +12,6 @@ ipnet.workspace = true
+ url.workspace = true
+ ts_util = { workspace = true, features = ["net"] }
+ libc = "0.2"
+-tokio = { workspace = true, features = ["rt", "macros", "net", "time", "signal"] }
++tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time", "signal"] }
+ tracing.workspace = true
+ tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index f459528..18443b0 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -38,6 +38,7 @@ usage: tsrsd --state FILE [options]
+                             without /etc/resolv.conf, net.dns1/net.dns2 are used automatically)
+   --ip-cmd PATH             iproute2/busybox `ip` binary to use (default: ip from PATH)
+   --resolve HOST            resolve HOST with the configured DNS and exit (diagnostics)
++  --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
+   --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
+   --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
+                             marked packets bypass tailnet routes (prevents routing loops)
+@@ -63,6 +64,7 @@ struct Args {
+     dns: Vec<IpAddr>,
+     ip_cmd: String,
+     resolve: Option<String>,
++    threads: usize,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -83,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
+         dns: vec![],
+         ip_cmd: "ip".into(),
+         resolve: None,
++        threads: 1,
+     };
+ 
+     while let Some(flag) = it.next() {
+@@ -121,6 +124,7 @@ fn parse_args() -> Result<Args, String> {
+             }
+             "--ip-cmd" => a.ip_cmd = val("--ip-cmd")?,
+             "--resolve" => a.resolve = Some(val("--resolve")?),
++            "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
+             "--fwmark" => {
+                 let v = val("--fwmark")?;
+                 a.fwmark = match v.strip_prefix("0x") {
+@@ -269,8 +273,7 @@ fn family(net: &IpNet) -> &'static str {
+     if matches!(net, IpNet::V4(_)) { "-4" } else { "-6" }
+ }
+ 
+-#[tokio::main(flavor = "current_thread")]
+-async fn main() {
++fn main() {
+     // procd/logd and log files don't render ANSI colours.
+     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
+     tracing_subscriber::fmt()
+@@ -293,7 +296,24 @@ async fn main() {
+         }
+     };
+ 
+-    if let Err(e) = run(args).await {
++    let rt = if args.threads == 1 {
++        tokio::runtime::Builder::new_current_thread().enable_all().build()
++    } else {
++        let mut b = tokio::runtime::Builder::new_multi_thread();
++        if args.threads > 1 {
++            b.worker_threads(args.threads);
++        }
++        b.thread_name("tsrsd-worker").enable_all().build()
++    };
++    let rt = match rt {
++        Ok(rt) => rt,
++        Err(e) => {
++            eprintln!("tsrsd: building runtime: {e}");
++            std::process::exit(1);
++        }
++    };
++
++    if let Err(e) = rt.block_on(run(args)) {
+         tracing::error!(error = %e, "fatal");
+         std::process::exit(1);
+     }
+-- 
+2.56.1
+

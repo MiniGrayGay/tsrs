@@ -1,0 +1,404 @@
+From 16a007d9f36ff323cf2bc7e09a39cf2912e762be Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 03:52:33 +0800
+Subject: [PATCH 4/8] fwmark bypass for own underlay sockets (SO_MARK 0x80000 +
+ policy rules), like tailscaled
+
+Without it, disco/WireGuard packets to a peer endpoint inside an accepted subnet route are routed
+back into the TUN device and loop (observed: ~9k pkt/s amplification between two tsrsd routers).
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ Cargo.lock                                    |  4 ++
+ crates/control_plane/ts_control/Cargo.toml    |  1 +
+ .../ts_control/src/control_dialer.rs          |  4 +-
+ crates/net/underlay/ts_derp/Cargo.toml        |  2 +-
+ crates/net/underlay/ts_derp/src/dial.rs       |  4 +-
+ crates/ts_runtime/Cargo.toml                  |  2 +-
+ crates/ts_runtime/src/direct.rs               |  4 +-
+ crates/tsrsd/Cargo.toml                       |  1 +
+ crates/tsrsd/src/main.rs                      | 30 ++++++--
+ crates/utils/ts_http_util/Cargo.toml          |  1 +
+ crates/utils/ts_http_util/src/lib.rs          |  2 +-
+ crates/utils/ts_util/Cargo.toml               |  4 ++
+ crates/utils/ts_util/src/lib.rs               |  2 +
+ crates/utils/ts_util/src/sockmark.rs          | 71 +++++++++++++++++++
+ 14 files changed, 118 insertions(+), 14 deletions(-)
+ create mode 100644 crates/utils/ts_util/src/sockmark.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 76368b4..22d6c89 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6200,6 +6200,7 @@ dependencies = [
+  "ts_packetfilter",
+  "ts_packetfilter_state",
+  "ts_tls_util",
++ "ts_util",
+  "url",
+  "zerocopy",
+ ]
+@@ -6377,6 +6378,7 @@ dependencies = [
+  "tracing-test",
+  "ts_test_util",
+  "ts_tls_util",
++ "ts_util",
+  "url",
+ ]
+ 
+@@ -6694,6 +6696,7 @@ dependencies = [
+  "futures-core",
+  "futures-util",
+  "heapless",
++ "libc",
+  "pin-project-lite",
+  "tokio",
+  "tokio-stream",
+@@ -6709,6 +6712,7 @@ dependencies = [
+  "tokio",
+  "tracing",
+  "tracing-subscriber",
++ "ts_util",
+  "url",
+ ]
+ 
+diff --git a/crates/control_plane/ts_control/Cargo.toml b/crates/control_plane/ts_control/Cargo.toml
+index 73c2808..8bb82d8 100644
+--- a/crates/control_plane/ts_control/Cargo.toml
++++ b/crates/control_plane/ts_control/Cargo.toml
+@@ -12,6 +12,7 @@ license.workspace = true
+ rust-version.workspace = true
+ 
+ [dependencies]
++ts_util = { workspace = true, features = ["net"] }
+ # Our crates.
+ ts_bitset.workspace = true
+ ts_capabilityversion = { workspace = true, features = ["serde"] }
+diff --git a/crates/control_plane/ts_control/src/control_dialer.rs b/crates/control_plane/ts_control/src/control_dialer.rs
+index 13a2b44..d304f41 100644
+--- a/crates/control_plane/ts_control/src/control_dialer.rs
++++ b/crates/control_plane/ts_control/src/control_dialer.rs
+@@ -80,7 +80,7 @@ impl Debug for ControlTcpDialer<'_> {
+ impl TcpDialer for ControlTcpDialer<'_> {
+     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
+         match self {
+-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
++            ControlTcpDialer::UseDns => ts_util::sockmark::tcp_connect(format!("{host}:{port}")).await,
+             ControlTcpDialer::Planned {
+                 candidate,
+                 attempted: used,
+@@ -90,7 +90,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
+ 
+                 match candidate.mode {
+                     DialMode::Ip(ip) => {
+-                        TcpStream::connect((ip, port))
++                        ts_util::sockmark::tcp_connect((ip, port))
+                             .timeout(candidate.timeout)
+                             .await?
+                     }
+diff --git a/crates/net/underlay/ts_derp/Cargo.toml b/crates/net/underlay/ts_derp/Cargo.toml
+index af3ca41..4e5deb6 100644
+--- a/crates/net/underlay/ts_derp/Cargo.toml
++++ b/crates/net/underlay/ts_derp/Cargo.toml
+@@ -17,7 +17,7 @@ ts_keys.workspace = true
+ ts_packet.workspace = true
+ ts_tls_util.workspace = true
+ ts_transport.workspace = true
+-ts_util = { workspace = true, features = ["alloc"] }
++ts_util = { workspace = true, features = ["alloc", "net"] }
+ 
+ # Unconditionally required dependencies.
+ bytes.workspace = true
+diff --git a/crates/net/underlay/ts_derp/src/dial.rs b/crates/net/underlay/ts_derp/src/dial.rs
+index 94ff2f8..d61ce08 100644
+--- a/crates/net/underlay/ts_derp/src/dial.rs
++++ b/crates/net/underlay/ts_derp/src/dial.rs
+@@ -199,8 +199,8 @@ async fn dial_by_ipusage(
+         IpUsage::FixedAddr(ip) => {
+             let ip = ip.into();
+ 
+-            TcpStream::connect((ip, port)).await.map(Some)
++            ts_util::sockmark::tcp_connect((ip, port)).await.map(Some)
+         }
+-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
++        IpUsage::UseDns => ts_util::sockmark::tcp_connect((hostname, port)).await.map(Some),
+     }
+ }
+diff --git a/crates/ts_runtime/Cargo.toml b/crates/ts_runtime/Cargo.toml
+index be88247..0d4e42a 100644
+--- a/crates/ts_runtime/Cargo.toml
++++ b/crates/ts_runtime/Cargo.toml
+@@ -32,7 +32,7 @@ ts_packetfilter_state.workspace = true
+ ts_transport.workspace = true
+ ts_derp.workspace = true
+ ts_tunnel.workspace = true
+-ts_util.workspace = true
++ts_util = { workspace = true, features = ["net"] }
+ 
+ # Unconditionally required dependencies.
+ futures.workspace = true
+diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
+index 6620efa..42cb83a 100644
+--- a/crates/ts_runtime/src/direct.rs
++++ b/crates/ts_runtime/src/direct.rs
+@@ -103,13 +103,13 @@ impl kameo::Actor for DirectActor {
+             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
+             .await?;
+ 
+-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
++        let sock4 = ts_util::sockmark::udp_bind("0.0.0.0:0").await.unwrap();
+         let sock4 = Arc::new(sock4);
+         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+ 
+         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
+ 
+-        let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
++        let sock6 = ts_util::sockmark::udp_bind("[::]:0").await.ok().map(Arc::new);
+         if let Some(sock6) = sock6.as_ref() {
+             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
+diff --git a/crates/tsrsd/Cargo.toml b/crates/tsrsd/Cargo.toml
+index ac186b8..859b907 100644
+--- a/crates/tsrsd/Cargo.toml
++++ b/crates/tsrsd/Cargo.toml
+@@ -10,6 +10,7 @@ publish = false
+ tailscale = { path = "../.." }
+ ipnet.workspace = true
+ url.workspace = true
++ts_util = { workspace = true, features = ["net"] }
+ libc = "0.2"
+ tokio = { workspace = true, features = ["rt", "macros", "net", "time", "signal"] }
+ tracing.workspace = true
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 83b6d5a..31da2f5 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -34,6 +34,8 @@ usage: tsrsd --state FILE [options]
+   --advertise-routes CIDRS  comma-separated subnets to advertise
+   --accept-routes           install kernel routes for subnets advertised by peers
+   --route-poll SECS         how often to resync peer routes (default: 5)
++  --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
++                            marked packets bypass tailnet routes (prevents routing loops)
+   --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
+                             policy rules make the main table win except for its default route.
+                             'main' installs routes in the main table without policy rules
+@@ -51,6 +53,7 @@ struct Args {
+     accept_routes: bool,
+     route_poll: u64,
+     table: String,
++    fwmark: u32,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -66,6 +69,7 @@ fn parse_args() -> Result<Args, String> {
+         accept_routes: false,
+         route_poll: 5,
+         table: "52".into(),
++        fwmark: 0x80000,
+     };
+ 
+     while let Some(flag) = it.next() {
+@@ -96,6 +100,14 @@ fn parse_args() -> Result<Args, String> {
+                 }
+                 a.table = t;
+             }
++            "--fwmark" => {
++                let v = val("--fwmark")?;
++                a.fwmark = match v.strip_prefix("0x") {
++                    Some(hex) => u32::from_str_radix(hex, 16),
++                    None => v.parse(),
++                }
++                .map_err(|e| format!("--fwmark: {e}"))?;
++            }
+             "-h" | "--help" => return Err(String::new()),
+             other => return Err(format!("unknown argument {other}")),
+         }
+@@ -124,16 +136,23 @@ fn ip(args: &[&str]) -> bool {
+ 
+ /// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
+ /// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
+-fn rules(add: bool, table: &str) {
++fn rules(add: bool, table: &str, fwmark: u32) {
+     if table == "main" || table == "254" {
+         return;
+     }
+     let op = if add { "add" } else { "del" };
++    let mark = format!("{fwmark:#x}/0xff0000");
+     for fam in ["-4", "-6"] {
+         // Remove leftovers from a previous run first so rules don't pile up.
+         if add {
+-            while ip_quiet(&[fam, "rule", "del", "pref", "5230"]) {}
+-            while ip_quiet(&[fam, "rule", "del", "pref", "5270"]) {}
++            for pref in ["5210", "5230", "5250", "5270"] {
++                while ip_quiet(&[fam, "rule", "del", "pref", pref]) {}
++            }
++        }
++        if fwmark != 0 {
++            // Our own underlay packets: main table only, never the tailnet table.
++            ip(&[fam, "rule", op, "pref", "5210", "fwmark", &mark, "lookup", "main"]);
++            ip(&[fam, "rule", op, "pref", "5250", "fwmark", &mark, "unreachable"]);
+         }
+         ip(&[fam, "rule", op, "pref", "5230", "lookup", "main", "suppress_prefixlength", "0"]);
+         ip(&[fam, "rule", op, "pref", "5270", "lookup", table]);
+@@ -183,6 +202,7 @@ async fn main() {
+ }
+ 
+ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
++    ts_util::sockmark::set_socket_mark(args.fwmark);
+     let mut config = Config::default_with_key_file(&args.state).await?;
+     if let Some(u) = &args.control_url {
+         config.control_server_url = u.clone();
+@@ -216,7 +236,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ip(&["-4", "addr", "replace", &format!("{v4}/32"), "dev", &ifname]);
+     ip(&["-6", "addr", "replace", &format!("{v6}/128"), "dev", &ifname]);
+     let table = args.table.clone();
+-    rules(true, &table);
++    rules(true, &table, args.fwmark);
+     ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
+     ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
+ 
+@@ -317,7 +337,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     if let Some(r) = routes {
+         r.abort();
+     }
+-    rules(false, &table);
++    rules(false, &table, args.fwmark);
+     // Routes on the TUN interface disappear with it when the process exits.
+     if let Ok(dev) = Arc::try_unwrap(dev) {
+         dev.shutdown(Some(Duration::from_secs(3))).await;
+diff --git a/crates/utils/ts_http_util/Cargo.toml b/crates/utils/ts_http_util/Cargo.toml
+index 6f24436..34828eb 100644
+--- a/crates/utils/ts_http_util/Cargo.toml
++++ b/crates/utils/ts_http_util/Cargo.toml
+@@ -11,6 +11,7 @@ license.workspace = true
+ rust-version.workspace = true
+ 
+ [dependencies]
++ts_util = { workspace = true, features = ["net"] }
+ # Our crates.
+ ts_tls_util.workspace = true
+ 
+diff --git a/crates/utils/ts_http_util/src/lib.rs b/crates/utils/ts_http_util/src/lib.rs
+index 7945f12..290b62c 100644
+--- a/crates/utils/ts_http_util/src/lib.rs
++++ b/crates/utils/ts_http_util/src/lib.rs
+@@ -123,7 +123,7 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
+ }
+ 
+ async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
+-    let conn = TcpStream::connect((
++    let conn = ts_util::sockmark::tcp_connect((
+         url.host_str().ok_or(Error::InvalidInput)?,
+         url.port_or_known_default()
+             .ok_or(Error::InvalidInput)
+diff --git a/crates/utils/ts_util/Cargo.toml b/crates/utils/ts_util/Cargo.toml
+index 07db91f..98f8e2a 100644
+--- a/crates/utils/ts_util/Cargo.toml
++++ b/crates/utils/ts_util/Cargo.toml
+@@ -16,6 +16,7 @@ pin-project-lite.workspace = true
+ 
+ futures-core = { workspace = true, optional = true }
+ tokio = { workspace = true, optional = true, features = ["time"] }
++libc = { version = "0.2", optional = true }
+ 
+ [dev-dependencies]
+ futures-util.workspace = true
+@@ -33,5 +34,8 @@ futures = ["futures-core"]
+ 
+ tokio = ["dep:tokio", "std", "futures"]
+ 
++# Socket marking helpers (SO_MARK) for underlay sockets.
++net = ["tokio", "tokio/net", "dep:libc"]
++
+ [lints]
+ workspace = true
+diff --git a/crates/utils/ts_util/src/lib.rs b/crates/utils/ts_util/src/lib.rs
+index bff3d7e..1f96c99 100644
+--- a/crates/utils/ts_util/src/lib.rs
++++ b/crates/utils/ts_util/src/lib.rs
+@@ -14,3 +14,5 @@ pub mod fmt;
+ pub mod fn_;
+ #[cfg(feature = "futures")]
+ pub mod futures;
++#[cfg(feature = "net")]
++pub mod sockmark;
+diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
+new file mode 100644
+index 0000000..0e1eefe
+--- /dev/null
++++ b/crates/utils/ts_util/src/sockmark.rs
+@@ -0,0 +1,71 @@
++//! Process-wide `SO_MARK` for the underlay sockets tailscale-rs opens (Linux).
++//!
++//! A node that routes tailnet subnets through a kernel TUN device must keep its *own* underlay
++//! traffic (control, DERP, STUN/disco, WireGuard) out of those routes, or packets to a peer
++//! endpoint that happens to sit inside an advertised subnet get routed back into the tunnel and
++//! loop. tailscaled solves this by marking its sockets (0x80000) and adding policy rules that
++//! send marked packets to the main table; [`set_socket_mark`] enables the same here.
++
++use core::sync::atomic::{AtomicU32, Ordering};
++use std::io;
++
++use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, UdpSocket, lookup_host};
++
++static MARK: AtomicU32 = AtomicU32::new(0);
++
++/// Set the mark applied to every socket created through this module afterwards (0 = none).
++pub fn set_socket_mark(mark: u32) {
++    MARK.store(mark, Ordering::Relaxed);
++}
++
++/// The currently configured socket mark (0 = none).
++pub fn socket_mark() -> u32 {
++    MARK.load(Ordering::Relaxed)
++}
++
++#[cfg(target_os = "linux")]
++fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
++    let mark = socket_mark();
++    if mark == 0 {
++        return Ok(());
++    }
++    // SAFETY: valid fd, pointer/len describe a live u32.
++    let rc = unsafe {
++        libc::setsockopt(
++            sock.as_raw_fd(),
++            libc::SOL_SOCKET,
++            libc::SO_MARK,
++            (&raw const mark).cast(),
++            core::mem::size_of::<u32>() as libc::socklen_t,
++        )
++    };
++    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
++}
++
++#[cfg(not(target_os = "linux"))]
++fn apply<S>(_sock: &S) -> io::Result<()> {
++    Ok(())
++}
++
++/// Like [`TcpStream::connect`], but marks the socket before connecting.
++pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
++    let mut last_err = None;
++    for addr in lookup_host(addr).await? {
++        let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
++        apply(&sock)?;
++        match sock.connect(addr).await {
++            Ok(stream) => return Ok(stream),
++            Err(e) => last_err = Some(e),
++        }
++    }
++    Err(last_err.unwrap_or_else(|| {
++        io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any address")
++    }))
++}
++
++/// Like [`UdpSocket::bind`], but marks the socket.
++pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
++    let sock = UdpSocket::bind(addr).await?;
++    apply(&sock)?;
++    Ok(sock)
++}
+-- 
+2.56.1
+

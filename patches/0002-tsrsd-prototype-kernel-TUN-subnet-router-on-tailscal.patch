@@ -1,0 +1,1204 @@
+From 2ac5522214b051eaa0cda65fc54d7d8f061e79d7 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 03:06:56 +0800
+Subject: [PATCH 2/8] tsrsd prototype: kernel-TUN subnet router on tailscale-rs
+
+- ts_control/runtime: advertise_routes (HostInfo.RoutableIPs) in register + map requests
+- runtime/tailscale: raw packet transport for all inbound self routes (own addrs + advertised
+  subnets), Device::take_raw_packets, Device::peer_subnet_routes
+- runtime: retry control dial with backoff instead of failing on_start (restart budget exhaustion)
+- runtime: reconnect DERP runner with backoff (based on linyiru/tailscale-rs@9922d68, #439)
+- runtime: canonicalize IPv4-mapped STUN addresses
+- netmon(linux): run initial netlink dumps sequentially (EBUSY, #485)
+- tls_util: TS_EXTRA_CA_FILE for private control-server CAs
+- vendor/kameo: fix forward/try_forward error path panicking on full/closed mailbox
+- tsrsd: daemon (TUN via ioctl, table-52 policy routing, peer route sync)
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ Cargo.lock                                    |  17 +-
+ Cargo.toml                                    |   6 +
+ .../ts_control/src/client/register.rs         |   2 +
+ crates/control_plane/ts_control/src/config.rs |   9 +
+ .../net/underlay/ts_netmon/src/linux/mod.rs   |  15 +-
+ crates/ts_runtime/src/control_runner.rs       |  37 ++-
+ crates/ts_runtime/src/lib.rs                  |  99 +++++-
+ crates/ts_runtime/src/multiderp/uniderp.rs    |  19 +-
+ crates/ts_runtime/src/peer_tracker.rs         |  25 ++
+ crates/ts_runtime/src/stunner.rs              |   3 +
+ crates/ts_runtime/tests/kameo_forward.rs      |  82 +++++
+ crates/tsrsd/Cargo.toml                       |  16 +
+ crates/tsrsd/src/main.rs                      | 311 ++++++++++++++++++
+ crates/tsrsd/src/tun.rs                       | 118 +++++++
+ crates/utils/ts_tls_util/src/lib.rs           |  23 +-
+ src/config/mod.rs                             |  18 +
+ src/lib.rs                                    |  69 ++++
+ 17 files changed, 842 insertions(+), 27 deletions(-)
+ create mode 100644 crates/ts_runtime/tests/kameo_forward.rs
+ create mode 100644 crates/tsrsd/Cargo.toml
+ create mode 100644 crates/tsrsd/src/main.rs
+ create mode 100644 crates/tsrsd/src/tun.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4093b41..76368b4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2752,8 +2752,6 @@ dependencies = [
+ [[package]]
+ name = "kameo"
+ version = "0.21.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aea00bfc3709c5b95be7c9a93289d0c3ff42cf9a3b77d532387242992705bca7"
+ dependencies = [
+  "downcast-rs",
+  "dyn-clone",
+@@ -5443,6 +5441,7 @@ dependencies = [
+  "chrono",
+  "clap",
+  "include_dir",
++ "ipnet",
+  "itertools 0.14.0",
+  "mime_guess",
+  "rand 0.10.4",
+@@ -5459,6 +5458,7 @@ dependencies = [
+  "ts_control",
+  "ts_keys",
+  "ts_netstack_smoltcp",
++ "ts_packet",
+  "ts_runtime",
+  "ts_test_util",
+  "url",
+@@ -6699,6 +6699,19 @@ dependencies = [
+  "tokio-stream",
+ ]
+ 
++[[package]]
++name = "tsrsd"
++version = "0.8.0"
++dependencies = [
++ "ipnet",
++ "libc",
++ "tailscale",
++ "tokio",
++ "tracing",
++ "tracing-subscriber",
++ "url",
++]
++
+ [[package]]
+ name = "tun-rs"
+ version = "2.8.18"
+diff --git a/Cargo.toml b/Cargo.toml
+index 29c733c..38146bb 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,6 +33,7 @@ members = [
+     "tools/checks",
+     "tools/ts_devtools",
+     "crates/ts_runtime",
++    "crates/tsrsd",
+     "crates/utils/ts_actor",
+     "crates/utils/ts_cli_util",
+     "crates/utils/ts_http_util",
+@@ -215,8 +216,10 @@ ts_runtime.workspace = true
+ ts_control.workspace = true
+ ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
+ ts_keys.workspace = true
++ts_packet.workspace = true
+ 
+ axum = { version = "0.8", optional = true }
++ipnet.workspace = true
+ bytes = { workspace = true, optional = true }
+ rand.workspace = true
+ ratatui = { version = "0.30", optional = true }
+@@ -271,3 +274,6 @@ name = "tcp_echo"
+ [[example]]
+ name = "ssh_peer_lookup"
+ required-features = ["ssh"]
++
++[patch.crates-io]
++kameo = { path = "../vendor/kameo" }
+diff --git a/crates/control_plane/ts_control/src/client/register.rs b/crates/control_plane/ts_control/src/client/register.rs
+index 4011250..eec713a 100644
+--- a/crates/control_plane/ts_control/src/client/register.rs
++++ b/crates/control_plane/ts_control/src/client/register.rs
+@@ -134,6 +134,8 @@ pub async fn register(
+             hostname: config.hostname.as_deref(),
+             app: &config.format_client_name(),
+             ipn_version: crate::PKG_VERSION,
++            routable_ips: (!config.advertise_routes.is_empty())
++                .then(|| config.advertise_routes.clone()),
+             ..Default::default()
+         },
+         nl_key: Some(network_lock_public_key),
+diff --git a/crates/control_plane/ts_control/src/config.rs b/crates/control_plane/ts_control/src/config.rs
+index b70c98f..2667eb9 100644
+--- a/crates/control_plane/ts_control/src/config.rs
++++ b/crates/control_plane/ts_control/src/config.rs
+@@ -28,6 +28,13 @@ pub struct Config {
+     ///
+     /// Ephemeral nodes are deleted by control after a short period of inactivity.
+     pub ephemeral: bool,
++
++    /// Subnet routes to advertise to the tailnet (`HostInfo.RoutableIPs`).
++    ///
++    /// The routes still need to be approved in the admin console (or by an auto-approver) before
++    /// peers will use them.
++    #[serde(default)]
++    pub advertise_routes: Vec<ipnet::IpNet>,
+ }
+ 
+ impl Config {
+@@ -52,6 +59,7 @@ impl Debug for Config {
+             .field("server_url", &self.server_url.as_str())
+             .field("client_name", &self.client_name)
+             .field("ephemeral", &self.ephemeral)
++            .field("advertise_routes", &self.advertise_routes)
+             .finish()
+     }
+ }
+@@ -64,6 +72,7 @@ impl Default for Config {
+             client_name: None,
+             tags: Default::default(),
+             ephemeral: false,
++            advertise_routes: Default::default(),
+         }
+     }
+ }
+diff --git a/crates/net/underlay/ts_netmon/src/linux/mod.rs b/crates/net/underlay/ts_netmon/src/linux/mod.rs
+index 13494dc..fd31da6 100644
+--- a/crates/net/underlay/ts_netmon/src/linux/mod.rs
++++ b/crates/net/underlay/ts_netmon/src/linux/mod.rs
+@@ -71,12 +71,17 @@ fn route_state(handle: Handle) -> impl Stream<Item = Result<Event, rtnetlink::Er
+ }
+ 
+ fn init_state(handle: Handle) -> impl Stream<Item = io::Result<Event>> {
+-    use tokio_stream::StreamExt;
+ 
+-    link_state(handle.clone())
+-        .merge(addr_state(handle.clone()))
+-        .merge(route_state(handle))
+-        .map_err(io::Error::other)
++    // The dumps share one netlink socket, and the kernel only allows one dump in flight per
++    // socket (a second one fails with EBUSY), so run them one after another rather than merged.
++    // `execute()` sends its dump request as soon as it's called, so build each dump stream
++    // lazily, only once the previous one has finished.
++    let (h1, h2) = (handle.clone(), handle.clone());
++    let link = futures_util::stream::once(async move { link_state(h1) }).flatten();
++    let addr = futures_util::stream::once(async move { addr_state(h2) }).flatten();
++    let route = futures_util::stream::once(async move { route_state(handle) }).flatten();
++
++    StreamExt::chain(StreamExt::chain(link, addr), route).map_err(io::Error::other)
+ }
+ 
+ fn stream() -> io::Result<impl Stream<Item = io::Result<Event>>> {
+diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
+index 0800879..077d9db 100644
+--- a/crates/ts_runtime/src/control_runner.rs
++++ b/crates/ts_runtime/src/control_runner.rs
+@@ -109,16 +109,30 @@ impl kameo::Actor for ControlRunner {
+     type Error = ControlRunnerError;
+ 
+     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+-        let client = params
+-            .env
+-            .ask::<DialerActor, _>(
+-                None,
+-                DialNext {
+-                    url: params.config.server_url.clone(),
+-                },
+-                true,
+-            )
+-            .await?;
++        // The control server may be unreachable for a while (restart, network outage). Failing
++        // `on_start` here burns through the supervisor's restart budget within milliseconds and
++        // leaves the runtime without a control connection for good, so keep retrying with backoff.
++        let mut backoff = core::time::Duration::from_secs(1);
++        let client = loop {
++            match params
++                .env
++                .ask::<DialerActor, _>(
++                    None,
++                    DialNext {
++                        url: params.config.server_url.clone(),
++                    },
++                    true,
++                )
++                .await
++            {
++                Ok(client) => break client,
++                Err(e) => {
++                    tracing::warn!(error = %e, retry_in = ?backoff, "dialing control server failed");
++                    tokio::time::sleep(backoff).await;
++                    backoff = (backoff * 2).min(core::time::Duration::from_secs(30));
++                }
++            }
++        };
+ 
+         Task::supervise_with(&slf, {
+             let aref = slf.downgrade();
+@@ -328,6 +342,9 @@ impl ControlRunner {
+         let host_info = request.host_info.get_or_insert_default();
+         host_info.app = &client_name;
+         host_info.ipn_version = ts_control::PKG_VERSION;
++        if !self.params.config.advertise_routes.is_empty() {
++            host_info.routable_ips = Some(self.params.config.advertise_routes.clone());
++        }
+ 
+         f(request).await
+     }
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index a70400a..dfe65e1 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -4,8 +4,10 @@ extern crate ts_netstack_smoltcp as netstack;
+ 
+ use std::sync::Arc;
+ 
+-use kameo::message::Context;
++use kameo::message::{Context, Message};
+ use tokio::sync::Mutex;
++use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
++use ts_transport::OverlayTransportId;
+ 
+ use crate::{
+     control_runner::ControlRunner, dataplane::DataplaneActor, env::RegForwarded,
+@@ -43,6 +45,61 @@ pub use task::{ErasedTask, Task};
+ /// The runtime for a tailscale device.
+ pub struct Runtime {
+     env: Env,
++    packet_transport: Option<PacketTransport>,
++}
++
++/// Raw IP packet access to this node's inbound tailnet traffic, enabled by
++/// [`Config::raw_packets`].
++///
++/// Inbound packets addressed to this node (its tailnet addresses and any subnet routes it
++/// advertises) arrive on `down`. Packets sent with `sender` go through the outbound overlay router
++/// like netstack traffic.
++pub struct PacketTransport {
++    /// Send packets into the data plane.
++    pub sender: PacketSender,
++    /// Receive packets from the data plane.
++    pub down: Rx<ToOverlay>,
++}
++
++/// Cloneable handle for sending packets through a [`PacketTransport`].
++#[derive(Clone)]
++pub struct PacketSender {
++    id: OverlayTransportId,
++    up: Tx<FromOverlay>,
++}
++
++impl PacketSender {
++    /// Send a batch of IP packets into the data plane.
++    ///
++    /// Reports whether the data plane is still running.
++    pub fn send_batch(&self, packets: Vec<ts_packet::PacketMut>) -> bool {
++        self.up.send((self.id, packets)).is_ok()
++    }
++
++    /// Send an IP packet into the data plane.
++    ///
++    /// Reports whether the data plane is still running.
++    pub fn send(&self, packet: &[u8]) -> bool {
++        self.send_batch(vec![packet.into()])
++    }
++}
++
++/// Take the [`PacketTransport`] enabled by [`Config::raw_packets`].
++///
++/// Replies `None` if raw packets are disabled or the transport was already taken.
++#[derive(Debug, Copy, Clone)]
++pub struct TakePacketTransport;
++
++impl Message<TakePacketTransport> for Runtime {
++    type Reply = Option<PacketTransport>;
++
++    async fn handle(
++        &mut self,
++        _: TakePacketTransport,
++        _ctx: &mut Context<Self, Self::Reply>,
++    ) -> Self::Reply {
++        self.packet_transport.take()
++    }
+ }
+ 
+ /// Configuration for starting a [`Runtime`].
+@@ -54,6 +111,10 @@ pub struct Config {
+     pub auth_key: Option<String>,
+     /// The keys to use.
+     pub keys: ts_keys::NodeState,
++    /// Deliver all inbound overlay traffic for this node (its tailnet addresses and its
++    /// advertised subnet routes) as raw IP packets through a [`PacketTransport`] instead of the
++    /// userspace netstack, e.g. to back an OS TUN device.
++    pub raw_packets: bool,
+ }
+ 
+ impl kameo::Actor for Runtime {
+@@ -83,6 +144,19 @@ impl kameo::Actor for Runtime {
+             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
+             .await?;
+ 
++        let packet_transport = if config.raw_packets {
++            let (id, up, down) = env
++                .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
++                .await?;
++
++            Some(PacketTransport {
++                sender: PacketSender { id, up },
++                down,
++            })
++        } else {
++            None
++        };
++
+         disco::Disco::supervise(&slf, env.clone()).spawn().await;
+ 
+         Multiderp::supervise(&slf, env.clone()).spawn().await;
+@@ -90,9 +164,18 @@ impl kameo::Actor for Runtime {
+             .spawn()
+             .await;
+ 
+-        route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
+-            .spawn()
+-            .await;
++        route_updater::RouteUpdater::supervise(
++            &slf,
++            (
++                env.clone(),
++                packet_transport
++                    .as_ref()
++                    .map(|t| t.sender.id)
++                    .unwrap_or(netstack_id),
++            ),
++        )
++        .spawn()
++        .await;
+         packetfilter::PacketfilterUpdater::supervise(&slf, env.clone())
+             .spawn()
+             .await;
+@@ -149,7 +232,10 @@ impl kameo::Actor for Runtime {
+         env.wait::<NetstackActor>(None).await?;
+         env.wait::<PeerTracker>(None).await?;
+ 
+-        Ok(Self { env })
++        Ok(Self {
++            env,
++            packet_transport,
++        })
+     }
+ }
+ 
+@@ -185,5 +271,6 @@ forward!(
+     PeerTracker,
+     peer_tracker::PeerByName,
+     peer_tracker::PeerByTailnetIp,
+-    peer_tracker::PeerByAcceptedRoute
++    peer_tracker::PeerByAcceptedRoute,
++    peer_tracker::PeerSubnetRoutes
+ );
+diff --git a/crates/ts_runtime/src/multiderp/uniderp.rs b/crates/ts_runtime/src/multiderp/uniderp.rs
+index e0f8af3..f053b06 100644
+--- a/crates/ts_runtime/src/multiderp/uniderp.rs
++++ b/crates/ts_runtime/src/multiderp/uniderp.rs
+@@ -69,8 +69,23 @@ impl Uniderp {
+ }
+ 
+ async fn start_runner(mut runner: Runner) {
+-    if let Err(e) = runner.run().await {
+-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
++    // A task that returns normally does not restart its linked actor, so a single failed DERP
++    // connection (server restart, network outage) used to leave this region dead for good.
++    // Keep reconnecting, with backoff so a region that fails immediately can't busy-loop.
++    // Based on linyiru/tailscale-rs@9922d68 (tailscale-rs#439).
++    let mut backoff = Duration::from_secs(1);
++    loop {
++        let started = Instant::now();
++        match runner.run().await {
++            Ok(()) => tracing::warn!(region_id = %runner.region_id, "derp client exited, reconnecting"),
++            Err(e) => tracing::error!(error = %e, region_id = %runner.region_id, "running derp client"),
++        }
++        // A connection that stayed up for a while resets the backoff.
++        if started.elapsed() > Duration::from_secs(60) {
++            backoff = Duration::from_secs(1);
++        }
++        tokio::time::sleep(backoff).await;
++        backoff = (backoff * 2).min(Duration::from_secs(30));
+     }
+ }
+ 
+diff --git a/crates/ts_runtime/src/peer_tracker.rs b/crates/ts_runtime/src/peer_tracker.rs
+index 60339a0..21022bf 100644
+--- a/crates/ts_runtime/src/peer_tracker.rs
++++ b/crates/ts_runtime/src/peer_tracker.rs
+@@ -159,6 +159,31 @@ mod msg_impl {
+             deleg
+         }
+ 
++        /// All subnet routes peers currently carry for us (their accepted routes other than
++        /// their own tailnet addresses and default routes), deduplicated and sorted.
++        ///
++        /// Returns an empty list until the first peer update from control has been seen.
++        #[message]
++        pub fn peer_subnet_routes(&mut self) -> Vec<ipnet::IpNet> {
++            let mut out = std::collections::BTreeSet::new();
++
++            self.env.kv_store().Peers.for_each(KV_OWNER, |_id, node| {
++                let own = [
++                    ipnet::IpNet::from(node.tailnet_address.ipv4),
++                    ipnet::IpNet::from(node.tailnet_address.ipv6),
++                ];
++
++                for route in &node.accepted_routes {
++                    if route.prefix_len() == 0 || own.contains(route) {
++                        continue;
++                    }
++                    out.insert(route.trunc());
++                }
++            });
++
++            out.into_iter().collect()
++        }
++
+         /// Lookup the peer that has the given tailnet IP address.
+         #[message(ctx)]
+         pub fn peer_by_tailnet_ip(
+diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
+index 12a2344..3bb0aba 100644
+--- a/crates/ts_runtime/src/stunner.rs
++++ b/crates/ts_runtime/src/stunner.rs
+@@ -34,6 +34,9 @@ impl Stunner {
+             if let Ok(Some(x)) =
+                 tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)).await
+             {
++                // The XOR-MAPPED-ADDRESS may come back IPv4-mapped (`::ffff:a.b.c.d`) when the
++                // socket is dual-stack; advertise it as plain IPv4 so peers can use it.
++                let x = SocketAddr::new(x.ip().to_canonical(), x.port());
+                 tracing::debug!(stun_addr = %x);
+ 
+                 self.env
+diff --git a/crates/ts_runtime/tests/kameo_forward.rs b/crates/ts_runtime/tests/kameo_forward.rs
+new file mode 100644
+index 0000000..3e8f6d0
+--- /dev/null
++++ b/crates/ts_runtime/tests/kameo_forward.rs
+@@ -0,0 +1,82 @@
++//! Regression test for the vendored kameo fix: forwarding an `ask` into a full (or closed)
++//! bounded mailbox must return an error instead of panicking in `downcast_message().unwrap()`.
++
++use std::{convert::Infallible, time::Duration};
++
++use kameo::{
++    Actor,
++    actor::{ActorRef, Spawn},
++    error::SendError,
++    mailbox,
++    message::{Context, Message},
++    reply::ForwardedReply,
++};
++
++struct Target;
++impl Actor for Target {
++    type Args = Self;
++    type Error = Infallible;
++    async fn on_start(state: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
++        Ok(state)
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Msg;
++impl Message<Msg> for Target {
++    type Reply = bool;
++    async fn handle(&mut self, _: Msg, _: &mut Context<Self, Self::Reply>) -> bool {
++        tokio::time::sleep(Duration::from_secs(30)).await;
++        true
++    }
++}
++
++struct Forwarder(ActorRef<Target>);
++impl Actor for Forwarder {
++    type Args = Self;
++    type Error = Infallible;
++    async fn on_start(state: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
++        Ok(state)
++    }
++}
++
++#[derive(Debug)]
++struct TryFwd;
++impl Message<TryFwd> for Forwarder {
++    type Reply = ForwardedReply<Msg, bool>;
++    async fn handle(&mut self, _: TryFwd, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
++        ctx.try_forward(&self.0, Msg)
++    }
++}
++
++#[tokio::test]
++async fn try_forward_into_full_mailbox_errors() {
++    let target = Target::spawn_with_mailbox(Target, mailbox::bounded(1));
++    target.wait_for_startup().await;
++    // One message in the handler, one queued: the mailbox is full.
++    target.tell(Msg).try_send().unwrap();
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    target.tell(Msg).try_send().unwrap();
++
++    let fwd = Forwarder::spawn(Forwarder(target.clone()));
++    let res = fwd.ask(TryFwd).await;
++    assert!(
++        matches!(res, Err(SendError::HandlerError(SendError::MailboxFull(Msg)))),
++        "unexpected: {res:?}"
++    );
++}
++
++#[tokio::test]
++async fn try_forward_to_stopped_actor_errors() {
++    let target = Target::spawn_with_mailbox(Target, mailbox::bounded(1));
++    target.wait_for_startup().await;
++    target.kill();
++    target.wait_for_shutdown().await;
++
++    let fwd = Forwarder::spawn(Forwarder(target.clone()));
++    let res = fwd.ask(TryFwd).await;
++    assert!(
++        matches!(res, Err(SendError::HandlerError(SendError::ActorNotRunning(Msg)))),
++        "unexpected: {res:?}"
++    );
++}
+diff --git a/crates/tsrsd/Cargo.toml b/crates/tsrsd/Cargo.toml
+new file mode 100644
+index 0000000..ac186b8
+--- /dev/null
++++ b/crates/tsrsd/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "tsrsd"
++description = "Prototype kernel-TUN subnet router daemon built on tailscale-rs"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++publish = false
++
++[dependencies]
++tailscale = { path = "../.." }
++ipnet.workspace = true
++url.workspace = true
++libc = "0.2"
++tokio = { workspace = true, features = ["rt", "macros", "net", "time", "signal"] }
++tracing.workspace = true
++tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+new file mode 100644
+index 0000000..598c618
+--- /dev/null
++++ b/crates/tsrsd/src/main.rs
+@@ -0,0 +1,311 @@
++//! `tsrsd`: prototype Tailscale subnet router daemon on top of tailscale-rs.
++//!
++//! Kernel TUN data path: the tailnet's inbound traffic for this node (its own tailnet addresses
++//! and its advertised subnets) is written to a TUN interface, and the kernel forwards it. Packets
++//! the kernel routes into the TUN interface (tailnet ranges and, with `--accept-routes`, the
++//! subnets other nodes advertise) are sent to the tailnet.
++//!
++//! The kernel does forwarding, NAT and firewalling; enable `net.ipv4.ip_forward` yourself.
++
++mod tun;
++
++use std::{
++    collections::BTreeSet,
++    net::IpAddr,
++    path::PathBuf,
++    process::Command,
++    sync::Arc,
++    time::Duration,
++};
++
++use ipnet::IpNet;
++use tailscale::{AuthState, Config, Device};
++use tokio::signal::unix::{SignalKind, signal};
++
++const USAGE: &str = "\
++usage: tsrsd --state FILE [options]
++
++  --state FILE              key/state file (created if missing)
++  --control-url URL         control server (default: Tailscale SaaS)
++  --auth-key KEY            auth key (or env TS_AUTH_KEY)
++  --hostname NAME           requested hostname
++  --tun NAME                TUN interface name (default: tailscale0)
++  --mtu N                   TUN MTU (default: 1280)
++  --advertise-routes CIDRS  comma-separated subnets to advertise
++  --accept-routes           install kernel routes for subnets advertised by peers
++  --route-poll SECS         how often to resync peer routes (default: 5)
++  --table N                 routing table for tailnet routes (default: 52); like tailscaled,
++                            policy rules make the main table win except for its default route
++";
++
++struct Args {
++    state: PathBuf,
++    control_url: Option<url::Url>,
++    auth_key: Option<String>,
++    hostname: Option<String>,
++    tun: String,
++    mtu: u32,
++    advertise: Vec<IpNet>,
++    accept_routes: bool,
++    route_poll: u64,
++    table: u32,
++}
++
++fn parse_args() -> Result<Args, String> {
++    let mut it = std::env::args().skip(1);
++    let mut a = Args {
++        state: PathBuf::new(),
++        control_url: None,
++        auth_key: std::env::var("TS_AUTH_KEY").ok().filter(|s| !s.is_empty()),
++        hostname: None,
++        tun: "tailscale0".into(),
++        mtu: 1280,
++        advertise: vec![],
++        accept_routes: false,
++        route_poll: 5,
++        table: 52,
++    };
++
++    while let Some(flag) = it.next() {
++        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
++        match flag.as_str() {
++            "--state" => a.state = val("--state")?.into(),
++            "--control-url" => {
++                a.control_url = Some(val("--control-url")?.parse().map_err(|e| format!("--control-url: {e}"))?)
++            }
++            "--auth-key" => a.auth_key = Some(val("--auth-key")?),
++            "--hostname" => a.hostname = Some(val("--hostname")?),
++            "--tun" => a.tun = val("--tun")?,
++            "--mtu" => a.mtu = val("--mtu")?.parse().map_err(|e| format!("--mtu: {e}"))?,
++            "--advertise-routes" => {
++                for r in val("--advertise-routes")?.split(',').filter(|s| !s.is_empty()) {
++                    let net: IpNet = r.parse().map_err(|e| format!("--advertise-routes {r}: {e}"))?;
++                    a.advertise.push(net.trunc());
++                }
++            }
++            "--accept-routes" => a.accept_routes = true,
++            "--route-poll" => {
++                a.route_poll = val("--route-poll")?.parse().map_err(|e| format!("--route-poll: {e}"))?
++            }
++            "--table" => a.table = val("--table")?.parse().map_err(|e| format!("--table: {e}"))?,
++            "-h" | "--help" => return Err(String::new()),
++            other => return Err(format!("unknown argument {other}")),
++        }
++    }
++
++    if a.state.as_os_str().is_empty() {
++        return Err("--state is required".into());
++    }
++    Ok(a)
++}
++
++/// Run `ip ARGS...`, logging failures. Returns whether it succeeded.
++fn ip(args: &[&str]) -> bool {
++    match Command::new("ip").args(args).output() {
++        Ok(o) if o.status.success() => true,
++        Ok(o) => {
++            tracing::warn!(cmd = ?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "ip failed");
++            false
++        }
++        Err(e) => {
++            tracing::error!(cmd = ?args, error = %e, "running ip");
++            false
++        }
++    }
++}
++
++/// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
++/// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
++fn rules(add: bool, table: &str) {
++    let op = if add { "add" } else { "del" };
++    for fam in ["-4", "-6"] {
++        // Remove leftovers from a previous run first so rules don't pile up.
++        if add {
++            while ip_quiet(&[fam, "rule", "del", "pref", "5230"]) {}
++            while ip_quiet(&[fam, "rule", "del", "pref", "5270"]) {}
++        }
++        ip(&[fam, "rule", op, "pref", "5230", "lookup", "main", "suppress_prefixlength", "0"]);
++        ip(&[fam, "rule", op, "pref", "5270", "lookup", table]);
++    }
++}
++
++fn ip_quiet(args: &[&str]) -> bool {
++    Command::new("ip")
++        .args(args)
++        .output()
++        .map(|o| o.status.success())
++        .unwrap_or(false)
++}
++
++fn family(net: &IpNet) -> &'static str {
++    if matches!(net, IpNet::V4(_)) { "-4" } else { "-6" }
++}
++
++#[tokio::main(flavor = "current_thread")]
++async fn main() {
++    tracing_subscriber::fmt()
++        .with_env_filter(
++            tracing_subscriber::EnvFilter::try_from_default_env()
++                .unwrap_or_else(|_| "info".into()),
++        )
++        .init();
++
++    let args = match parse_args() {
++        Ok(a) => a,
++        Err(e) => {
++            if !e.is_empty() {
++                eprintln!("tsrsd: {e}\n");
++            }
++            eprint!("{USAGE}");
++            std::process::exit(2);
++        }
++    };
++
++    if let Err(e) = run(args).await {
++        tracing::error!(error = %e, "fatal");
++        std::process::exit(1);
++    }
++}
++
++async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
++    let mut config = Config::default_with_key_file(&args.state).await?;
++    if let Some(u) = &args.control_url {
++        config.control_server_url = u.clone();
++    }
++    config.requested_hostname = args.hostname.clone();
++    config.client_name = Some("tsrsd".into());
++    config.advertise_routes = args.advertise.clone();
++    config.raw_packets = true;
++
++    let dev = Arc::new(Device::new(&config, args.auth_key.clone()).await?);
++
++    loop {
++        match dev.is_authorized().await? {
++            AuthState::Authorized => break,
++            AuthState::NotAuthorized(url) => {
++                tracing::warn!(%url, "node not authorized; visit the URL to log in");
++                tokio::time::sleep(Duration::from_secs(5)).await;
++            }
++        }
++    }
++
++    let v4 = dev.ipv4_addr().await?;
++    let v6 = dev.ipv6_addr().await?;
++    tracing::info!(%v4, %v6, advertise = ?args.advertise, "authorized");
++
++    let tun = Arc::new(tun::Tun::open(&args.tun)?);
++    let ifname = tun.name().to_owned();
++    let mtu = args.mtu.to_string();
++
++    ip(&["link", "set", "dev", &ifname, "mtu", &mtu, "up"]);
++    ip(&["-4", "addr", "replace", &format!("{v4}/32"), "dev", &ifname]);
++    ip(&["-6", "addr", "replace", &format!("{v6}/128"), "dev", &ifname]);
++    let table = args.table.to_string();
++    rules(true, &table);
++    ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
++    ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
++
++    let mut raw = dev
++        .take_raw_packets()
++        .await?
++        .ok_or("raw packet transport unavailable")?;
++    let sender = raw.sender();
++
++    // TUN -> tailnet.
++    let tun_rx = tun.clone();
++    let up = tokio::spawn(async move {
++        let mut buf = vec![0u8; 65536];
++        let mut batch = Vec::with_capacity(64);
++        loop {
++            batch.clear();
++            if let Err(e) = tun_rx.recv_batch(&mut buf, 64, &mut batch).await {
++                tracing::error!(error = %e, "tun read");
++                return;
++            }
++            let packets = batch.drain(..).map(Into::into).collect();
++            if !sender.send_batch(packets) {
++                tracing::error!("data plane closed");
++                return;
++            }
++        }
++    });
++
++    // Tailnet -> TUN.
++    let tun_tx = tun.clone();
++    let down = tokio::spawn(async move {
++        while let Some(packets) = raw.recv_batch().await {
++            for p in packets {
++                if let Err(e) = tun_tx.send(p.as_ref()).await {
++                    tracing::error!(error = %e, "tun write");
++                    return;
++                }
++            }
++        }
++        tracing::error!("raw packet stream ended");
++    });
++
++    // Peer subnet routes -> kernel.
++    let routes = if args.accept_routes {
++        let dev = dev.clone();
++        let ifname = ifname.clone();
++        let own = args.advertise.clone();
++        let poll = Duration::from_secs(args.route_poll.max(1));
++        let table = table.clone();
++        Some(tokio::spawn(async move {
++            let mut installed: BTreeSet<IpNet> = BTreeSet::new();
++            loop {
++                match dev.peer_subnet_routes().await {
++                    Ok(list) => {
++                        let want: BTreeSet<IpNet> = list
++                            .into_iter()
++                            .filter(|r| !is_tailnet_range(r))
++                            .filter(|r| !own.iter().any(|o| o.contains(r) || r.contains(o)))
++                            .collect();
++
++                        for r in want.difference(&installed) {
++                            tracing::info!(route = %r, "adding peer route");
++                            ip(&[family(r), "route", "replace", &r.to_string(), "dev", &ifname, "table", &table]);
++                        }
++                        for r in installed.difference(&want) {
++                            tracing::info!(route = %r, "removing peer route");
++                            ip(&[family(r), "route", "del", &r.to_string(), "dev", &ifname, "table", &table]);
++                        }
++                        installed = want;
++                    }
++                    Err(e) => tracing::warn!(error = %e, "querying peer routes"),
++                }
++                tokio::time::sleep(poll).await;
++            }
++        }))
++    } else {
++        None
++    };
++
++    let mut term = signal(SignalKind::terminate())?;
++    let mut int = signal(SignalKind::interrupt())?;
++    tokio::select! {
++        _ = term.recv() => tracing::info!("SIGTERM"),
++        _ = int.recv() => tracing::info!("SIGINT"),
++        _ = up => tracing::error!("tun reader stopped"),
++        _ = down => tracing::error!("tun writer stopped"),
++    }
++
++    if let Some(r) = routes {
++        r.abort();
++    }
++    rules(false, &table);
++    // Routes on the TUN interface disappear with it when the process exits.
++    if let Ok(dev) = Arc::try_unwrap(dev) {
++        dev.shutdown(Some(Duration::from_secs(3))).await;
++    }
++    Ok(())
++}
++
++fn is_tailnet_range(r: &IpNet) -> bool {
++    let cgnat: IpNet = "100.64.0.0/10".parse().unwrap();
++    let ula: IpNet = "fd7a:115c:a1e0::/48".parse().unwrap();
++    match r.addr() {
++        IpAddr::V4(_) => cgnat.contains(r),
++        IpAddr::V6(_) => ula.contains(r),
++    }
++}
+diff --git a/crates/tsrsd/src/tun.rs b/crates/tsrsd/src/tun.rs
+new file mode 100644
+index 0000000..919911c
+--- /dev/null
++++ b/crates/tsrsd/src/tun.rs
+@@ -0,0 +1,118 @@
++//! Minimal Linux TUN device (IFF_TUN | IFF_NO_PI) driven by tokio's `AsyncFd`.
++
++use std::{
++    ffi::CStr,
++    fs::{File, OpenOptions},
++    io::{self, Read, Write},
++    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
++};
++
++use tokio::io::unix::AsyncFd;
++
++const IFF_TUN: libc::c_short = 0x0001;
++const IFF_NO_PI: libc::c_short = 0x1000;
++
++// _IOW('T', 202, int). MIPS and PowerPC encode the direction bits differently.
++#[cfg(any(target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64"))]
++const TUNSETIFF: libc::c_ulong = 0x800454ca;
++#[cfg(not(any(target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64")))]
++const TUNSETIFF: libc::c_ulong = 0x400454ca;
++
++#[repr(C)]
++struct IfReq {
++    name: [libc::c_char; libc::IFNAMSIZ],
++    flags: libc::c_short,
++    _pad: [u8; 22],
++}
++
++pub struct Tun {
++    fd: AsyncFd<File>,
++    name: String,
++}
++
++impl Tun {
++    /// Create (or attach to) the TUN interface `name`.
++    pub fn open(name: &str) -> io::Result<Self> {
++        if name.is_empty() || name.len() >= libc::IFNAMSIZ {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad interface name"));
++        }
++
++        let file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
++            .open("/dev/net/tun")?;
++
++        let mut req = IfReq {
++            name: [0; libc::IFNAMSIZ],
++            flags: IFF_TUN | IFF_NO_PI,
++            _pad: [0; 22],
++        };
++        for (dst, src) in req.name.iter_mut().zip(name.bytes()) {
++            *dst = src as libc::c_char;
++        }
++
++        // SAFETY: valid fd and a properly sized, initialised ifreq.
++        let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
++        if rc < 0 {
++            return Err(io::Error::last_os_error());
++        }
++
++        // SAFETY: the kernel NUL-terminates the returned name within IFNAMSIZ.
++        let actual = unsafe { CStr::from_ptr(req.name.as_ptr()) }
++            .to_string_lossy()
++            .into_owned();
++
++        #[allow(deprecated)]
++        let fd = AsyncFd::new(file)?;
++
++        Ok(Self {
++            fd,
++            name: actual,
++        })
++    }
++
++    pub fn name(&self) -> &str {
++        &self.name
++    }
++
++    /// Wait for at least one packet, then drain up to `max` packets without blocking.
++    pub async fn recv_batch(&self, buf: &mut [u8], max: usize, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
++        loop {
++            let mut guard = self.fd.readable().await?;
++
++            while out.len() < max {
++                match (&*guard.get_inner()).read(buf) {
++                    Ok(0) => break,
++                    Ok(n) => out.push(buf[..n].to_vec()),
++                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
++                        guard.clear_ready();
++                        break;
++                    }
++                    Err(e) => return Err(e),
++                }
++            }
++
++            if !out.is_empty() {
++                return Ok(());
++            }
++        }
++    }
++
++    /// Write one packet; drops it (returning `Ok`) if the kernel queue is full.
++    pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
++        loop {
++            let mut guard = self.fd.writable().await?;
++            match (&*guard.get_inner()).write(packet) {
++                Ok(_) => return Ok(()),
++                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
++                    guard.clear_ready();
++                    continue;
++                }
++                // Malformed packets (e.g. not IPv4/IPv6) are rejected by the kernel: drop them.
++                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => return Ok(()),
++                Err(e) => return Err(e),
++            }
++        }
++    }
++}
+diff --git a/crates/utils/ts_tls_util/src/lib.rs b/crates/utils/ts_tls_util/src/lib.rs
+index 6e4e32f..ff580c7 100644
+--- a/crates/utils/ts_tls_util/src/lib.rs
++++ b/crates/utils/ts_tls_util/src/lib.rs
+@@ -16,10 +16,29 @@ mod insecure;
+ #[cfg(feature = "insecure")]
+ pub use insecure::connect_insecure;
+ 
++/// Environment variable naming a PEM file of additional trusted root certificates, e.g. the
++/// private CA of a self-hosted control server.
++pub const EXTRA_CA_FILE_VAR: &str = "TS_EXTRA_CA_FILE";
++
+ static ROOT_CERT_STORE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+-    Arc::new(RootCertStore {
++    let mut store = RootCertStore {
+         roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+-    })
++    };
++
++    if let Some(path) = std::env::var_os(EXTRA_CA_FILE_VAR) {
++        use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
++
++        match CertificateDer::pem_file_iter(&path) {
++            Ok(certs) => {
++                let (added, ignored) =
++                    store.add_parsable_certificates(certs.filter_map(Result::ok));
++                tracing::info!(path = ?path, added, ignored, "loaded extra root certificates");
++            }
++            Err(e) => tracing::error!(path = ?path, error = %e, "reading extra root certificates"),
++        }
++    }
++
++    Arc::new(store)
+ });
+ 
+ /// Establishes a TLS stream with a server over an existing connection.
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 522309f..aa92ce3 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -48,6 +48,21 @@ pub struct Config {
+     ///
+     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
+     pub ephemeral: bool,
++
++    /// Subnet routes to advertise to the tailnet, making this node a subnet router.
++    ///
++    /// Routes must still be approved in the admin console before peers use them. Traffic for
++    /// them only reaches the embedder with [`raw_packets`](Config::raw_packets) set.
++    pub advertise_routes: Vec<ipnet::IpNet>,
++
++    /// Exchange raw IP packets for this node's inbound tailnet traffic (its own addresses and
++    /// its advertised subnet routes) instead of terminating them in the userspace netstack,
++    /// e.g. to back an OS TUN interface.
++    ///
++    /// Take the packet handle with [`Device::take_raw_packets`](crate::Device::take_raw_packets).
++    /// Socket methods such as [`Device::udp_bind`](crate::Device::udp_bind) don't receive traffic
++    /// in this mode.
++    pub raw_packets: bool,
+ }
+ 
+ impl Config {
+@@ -160,6 +175,7 @@ impl From<&Config> for ts_control::Config {
+             server_url: value.control_server_url.clone(),
+             tags: value.requested_tags.clone(),
+             ephemeral: value.ephemeral,
++            advertise_routes: value.advertise_routes.clone(),
+         }
+     }
+ }
+@@ -182,6 +198,8 @@ impl Default for Config {
+             requested_hostname: None,
+             requested_tags: vec![],
+             ephemeral: false,
++            advertise_routes: vec![],
++            raw_packets: false,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 4a2f7b7..fcfc6c0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -206,6 +206,7 @@ impl Device {
+             control_config: config.into(),
+             auth_key,
+             keys,
++            raw_packets: config.raw_packets,
+         });
+ 
+         rt.wait_for_startup_result()
+@@ -326,6 +327,30 @@ impl Device {
+             .map_err(Into::into)
+     }
+ 
++    /// All subnet routes currently offered by peers (excluding their own tailnet addresses and
++    /// default routes), e.g. to install matching OS routes towards a TUN interface.
++    pub async fn peer_subnet_routes(&self) -> Result<Vec<ipnet::IpNet>, Error> {
++        self.runtime
++            .ask(ts_runtime::peer_tracker::PeerSubnetRoutes)
++            .await
++            .map_err(ts_runtime::Error::from)
++            .map_err(Into::into)
++    }
++
++    /// Take the raw IP packet handle for this device's inbound tailnet traffic.
++    ///
++    /// Returns `None` if [`Config::raw_packets`] is not set, or if the handle has already been
++    /// taken.
++    pub async fn take_raw_packets(&self) -> Result<Option<RawPackets>, Error> {
++        let transport = self
++            .runtime
++            .ask(ts_runtime::TakePacketTransport)
++            .await
++            .map_err(ts_runtime::Error::from)?;
++
++        Ok(transport.map(|inner| RawPackets { inner }))
++    }
++
+     /// Attempt to gracefully shut down this device's runtime.
+     ///
+     /// Reports whether the device was fully shut down before the timeout. It is still shut
+@@ -381,3 +406,47 @@ pub mod keys {
+         NodeKeyPair, NodePrivateKey, NodePublicKey, NodeState, PersistState,
+     };
+ }
++
++/// Raw IPv4/IPv6 packet access to this device's inbound tailnet traffic.
++///
++/// Obtained from [`Device::take_raw_packets`] when [`Config::raw_packets`] is set. Packets from
++/// tailnet peers addressed to this node or to one of its advertised subnet routes, after the
++/// source and packet filters, are delivered by [`recv_batch`](RawPackets::recv_batch). Packets
++/// passed to [`RawPacketSender::send_batch`] are routed to tailnet peers like netstack traffic.
++pub struct RawPackets {
++    inner: ts_runtime::PacketTransport,
++}
++
++impl RawPackets {
++    /// Get a cloneable handle for sending packets to the tailnet.
++    pub fn sender(&self) -> RawPacketSender {
++        RawPacketSender(self.inner.sender.clone())
++    }
++
++    /// Receive the next batch of IP packets from the tailnet.
++    ///
++    /// Returns `None` once the device has shut down. This method is cancel-safe.
++    pub async fn recv_batch(&mut self) -> Option<Vec<ts_packet::PacketMut>> {
++        self.inner.down.recv().await
++    }
++}
++
++/// Cloneable handle for sending packets through [`RawPackets`].
++#[derive(Clone)]
++pub struct RawPacketSender(ts_runtime::PacketSender);
++
++impl RawPacketSender {
++    /// Send a batch of IP packets to the tailnet. Packets without a route to a peer are dropped.
++    ///
++    /// Reports whether the device is still running.
++    pub fn send_batch(&self, packets: Vec<ts_packet::PacketMut>) -> bool {
++        self.0.send_batch(packets)
++    }
++
++    /// Send one IP packet to the tailnet. Packets without a route to a peer are dropped.
++    ///
++    /// Reports whether the device is still running.
++    pub fn send(&self, packet: &[u8]) -> bool {
++        self.0.send(packet)
++    }
++}
+-- 
+2.56.1
+

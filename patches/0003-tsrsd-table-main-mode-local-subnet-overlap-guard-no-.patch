@@ -1,0 +1,184 @@
+From efbb83f04bd994005527cc0c8538493b9fe4956e Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 03:32:42 +0800
+Subject: [PATCH 3/8] tsrsd: --table main mode, local-subnet overlap guard, no
+ ANSI off-tty; ts_derp: no panic when no DERP server reachable
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ crates/net/underlay/ts_derp/src/client.rs |  5 +-
+ crates/net/underlay/ts_derp/src/error.rs  |  8 ++++
+ crates/tsrsd/src/main.rs                  | 58 ++++++++++++++++++++---
+ 3 files changed, 63 insertions(+), 8 deletions(-)
+
+diff --git a/crates/net/underlay/ts_derp/src/client.rs b/crates/net/underlay/ts_derp/src/client.rs
+index 726ddb6..d24e488 100644
+--- a/crates/net/underlay/ts_derp/src/client.rs
++++ b/crates/net/underlay/ts_derp/src/client.rs
+@@ -34,7 +34,7 @@ pub struct Client<Io> {
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
++    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
+         return Ok(None);
+     };
+ 
+@@ -214,7 +214,8 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.unwrap();
++        // `None` means every server in the region failed to dial: an error, not a bug.
++        let conn = connect(region).await?.ok_or(Error::NoReachableServer)?;
+ 
+         Client::handshake(conn, node_keypair).await
+     }
+diff --git a/crates/net/underlay/ts_derp/src/error.rs b/crates/net/underlay/ts_derp/src/error.rs
+index 4601e37..8fa1c65 100644
+--- a/crates/net/underlay/ts_derp/src/error.rs
++++ b/crates/net/underlay/ts_derp/src/error.rs
+@@ -28,6 +28,14 @@ pub enum Error {
+     /// Error in HTTP connection.
+     #[error("http error")]
+     Http,
++
++    /// None of the region's DERP servers could be reached.
++    #[error("no reachable DERP server in region")]
++    NoReachableServer,
++
++    /// Establishing the TLS connection to a DERP server failed.
++    #[error("dialing DERP server: {0}")]
++    Dial(#[from] crate::dial::Error),
+ }
+ 
+ impl From<ts_http_util::Error> for Error {
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 598c618..83b6d5a 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -34,8 +34,10 @@ usage: tsrsd --state FILE [options]
+   --advertise-routes CIDRS  comma-separated subnets to advertise
+   --accept-routes           install kernel routes for subnets advertised by peers
+   --route-poll SECS         how often to resync peer routes (default: 5)
+-  --table N                 routing table for tailnet routes (default: 52); like tailscaled,
+-                            policy rules make the main table win except for its default route
++  --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
++                            policy rules make the main table win except for its default route.
++                            'main' installs routes in the main table without policy rules
++                            (for kernels < 3.12, which lack suppress_prefixlength)
+ ";
+ 
+ struct Args {
+@@ -48,7 +50,7 @@ struct Args {
+     advertise: Vec<IpNet>,
+     accept_routes: bool,
+     route_poll: u64,
+-    table: u32,
++    table: String,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -63,7 +65,7 @@ fn parse_args() -> Result<Args, String> {
+         advertise: vec![],
+         accept_routes: false,
+         route_poll: 5,
+-        table: 52,
++        table: "52".into(),
+     };
+ 
+     while let Some(flag) = it.next() {
+@@ -87,7 +89,13 @@ fn parse_args() -> Result<Args, String> {
+             "--route-poll" => {
+                 a.route_poll = val("--route-poll")?.parse().map_err(|e| format!("--route-poll: {e}"))?
+             }
+-            "--table" => a.table = val("--table")?.parse().map_err(|e| format!("--table: {e}"))?,
++            "--table" => {
++                let t = val("--table")?;
++                if t != "main" && t.parse::<u32>().is_err() {
++                    return Err(format!("--table: expected a number or 'main', got {t}"));
++                }
++                a.table = t;
++            }
+             "-h" | "--help" => return Err(String::new()),
+             other => return Err(format!("unknown argument {other}")),
+         }
+@@ -117,6 +125,9 @@ fn ip(args: &[&str]) -> bool {
+ /// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
+ /// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
+ fn rules(add: bool, table: &str) {
++    if table == "main" || table == "254" {
++        return;
++    }
+     let op = if add { "add" } else { "del" };
+     for fam in ["-4", "-6"] {
+         // Remove leftovers from a previous run first so rules don't pile up.
+@@ -143,7 +154,11 @@ fn family(net: &IpNet) -> &'static str {
+ 
+ #[tokio::main(flavor = "current_thread")]
+ async fn main() {
++    // procd/logd and log files don't render ANSI colours.
++    let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
+     tracing_subscriber::fmt()
++        .with_ansi(ansi)
++        .with_writer(std::io::stderr)
+         .with_env_filter(
+             tracing_subscriber::EnvFilter::try_from_default_env()
+                 .unwrap_or_else(|_| "info".into()),
+@@ -200,7 +215,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ip(&["link", "set", "dev", &ifname, "mtu", &mtu, "up"]);
+     ip(&["-4", "addr", "replace", &format!("{v4}/32"), "dev", &ifname]);
+     ip(&["-6", "addr", "replace", &format!("{v6}/128"), "dev", &ifname]);
+-    let table = args.table.to_string();
++    let table = args.table.clone();
+     rules(true, &table);
+     ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
+     ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
+@@ -260,6 +275,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+                             .into_iter()
+                             .filter(|r| !is_tailnet_range(r))
+                             .filter(|r| !own.iter().any(|o| o.contains(r) || r.contains(o)))
++                            // Never shadow a subnet that's directly connected here.
++                            .filter(|r| {
++                                let local = local_subnets();
++                                let clash = local.iter().any(|l| l.contains(r) || r.contains(l));
++                                if clash {
++                                    tracing::debug!(route = %r, "skipping peer route overlapping a local subnet");
++                                }
++                                !clash
++                            })
+                             .collect();
+ 
+                         for r in want.difference(&installed) {
+@@ -301,6 +325,28 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     Ok(())
+ }
+ 
++/// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
++fn local_subnets() -> Vec<IpNet> {
++    let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
++        return vec![];
++    };
++    String::from_utf8_lossy(&out.stdout)
++        .lines()
++        .filter_map(|l| {
++            let mut it = l.split_whitespace();
++            while let Some(tok) = it.next() {
++                if tok == "inet" || tok == "inet6" {
++                    return it.next()?.parse::<IpNet>().ok();
++                }
++            }
++            None
++        })
++        .map(|n| n.trunc())
++        .filter(|n| !n.addr().is_loopback() && !is_tailnet_range(n) && n.prefix_len() > 0)
++        .filter(|n| !matches!(n, IpNet::V6(v6) if v6.addr().is_unicast_link_local()))
++        .collect()
++}
++
+ fn is_tailnet_range(r: &IpNet) -> bool {
+     let cgnat: IpNet = "100.64.0.0/10".parse().unwrap();
+     let ula: IpNet = "fd7a:115c:a1e0::/48".parse().unwrap();
+-- 
+2.56.1
+

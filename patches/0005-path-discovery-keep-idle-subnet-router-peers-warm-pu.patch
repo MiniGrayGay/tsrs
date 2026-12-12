@@ -1,0 +1,617 @@
+From d8d1bfee137e60af59ea7d6e232832afaa762269 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 09:41:05 +0800
+Subject: [PATCH 5/8] path discovery: keep idle subnet-router peers warm;
+ publish best path every round and on first pong
+
+- keepalive_subnet_routers (tsrsd default on, --no-keepalive): peers advertising subnet routes stay
+  pinned; while idle with a direct path only that path is pinged every 20s (NAT keepalive), full
+  rediscovery on loss or every 5 min, slower (20s) rediscovery when no direct path exists
+- fix: best path was only published on empty->non-empty transitions, so a dead direct path was never
+  replaced by DERP while the peer stayed active; now published every round (incl. None)
+- publish a working path as soon as its pong arrives instead of after the next 5s round
+- unreachable disco endpoints logged at debug, not warn every probe
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ crates/ts_runtime/src/direct.rs          |  17 +-
+ crates/ts_runtime/src/lib.rs             |   4 +-
+ crates/ts_runtime/src/path_discoverer.rs | 327 ++++++++++++++++++++---
+ crates/tsrsd/src/main.rs                 |   5 +
+ src/config/mod.rs                        |   6 +
+ src/lib.rs                               |   1 +
+ 6 files changed, 321 insertions(+), 39 deletions(-)
+
+diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
+index 42cb83a..684c66d 100644
+--- a/crates/ts_runtime/src/direct.rs
++++ b/crates/ts_runtime/src/direct.rs
+@@ -210,13 +210,28 @@ impl Message<SendDisco> for DirectActor {
+         };
+ 
+         if let Err(e) = sock.send_to(&buf, ep).await {
+-            tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
++            // Peers advertise every address they have; many (other families, other LANs) are
++            // simply unroutable from here. That's expected, not worth a warning every probe.
++            if matches!(
++                e.raw_os_error(),
++                Some(libc_errno::ENETUNREACH | libc_errno::EHOSTUNREACH | libc_errno::EADDRNOTAVAIL)
++            ) {
++                tracing::debug!(?ep, error = %e, "disco endpoint unreachable");
++            } else {
++                tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
++            }
+         } else {
+             tracing::trace!(?ep, "sent disco msg");
+         }
+     }
+ }
+ 
++mod libc_errno {
++    pub const ENETUNREACH: i32 = 101;
++    pub const EHOSTUNREACH: i32 = 113;
++    pub const EADDRNOTAVAIL: i32 = 99;
++}
++
+ const CGNAT_RANGE: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10);
+ const TS_IP6_ULA: ipnet::Ipv6Net =
+     ipnet::Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index dfe65e1..cb91385 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -115,6 +115,8 @@ pub struct Config {
+     /// advertised subnet routes) as raw IP packets through a [`PacketTransport`] instead of the
+     /// userspace netstack, e.g. to back an OS TUN device.
+     pub raw_packets: bool,
++    /// Keep direct paths to peers that advertise subnet routes alive while idle (L3 site links).
++    pub keepalive_subnet_routers: bool,
+ }
+ 
+ impl kameo::Actor for Runtime {
+@@ -183,7 +185,7 @@ impl kameo::Actor for Runtime {
+             .spawn()
+             .await;
+         stunner::Stunner::supervise(&slf, env.clone()).spawn().await;
+-        path_discoverer::PathDiscoverer::supervise(&slf, env.clone())
++        path_discoverer::PathDiscoverer::supervise(&slf, (env.clone(), config.keepalive_subnet_routers))
+             .spawn()
+             .await;
+ 
+diff --git a/crates/ts_runtime/src/path_discoverer.rs b/crates/ts_runtime/src/path_discoverer.rs
+index 33c576c..1014e37 100644
+--- a/crates/ts_runtime/src/path_discoverer.rs
++++ b/crates/ts_runtime/src/path_discoverer.rs
+@@ -58,8 +58,18 @@ pub struct PathDiscoverer {
+     active_peers: ActivePeers,
+     best_paths: BestPathMap,
+     env: Env,
++
++    /// Keep path discovery (and NAT mappings) alive for peers that advertise subnet routes, even
++    /// when there is no traffic to them. See [`PathDiscoverer::pinned_peers`].
++    keepalive_subnet_routers: bool,
++    /// Peers kept alive regardless of traffic.
++    pinned: HashSet<PeerId>,
++    /// Running per-peer path discovery actors.
++    peer_pds: HashMap<PeerId, ActorRef<PeerPd>>,
+ }
+ 
++const PD_KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("path discovery");
++
+ pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
+ 
+ #[derive(Clone)]
+@@ -72,18 +82,25 @@ struct PeerBestPath {
+ }
+ 
+ impl kameo::Actor for PathDiscoverer {
+-    type Args = Env;
++    type Args = (Env, bool);
+     type Error = Error;
+ 
+-    async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
++    async fn on_start(
++        (env, keepalive_subnet_routers): Self::Args,
++        slf: ActorRef<Self>,
++    ) -> Result<Self, Self::Error> {
+         env.subscribe::<ActivePeers>(&slf).await?;
+         env.subscribe::<PeerBestPath>(&slf).await?;
++        env.subscribe::<Arc<PeerState>>(&slf).await?;
+         env.register(None, &slf).await?;
+ 
+         Ok(Self {
+             env,
+             best_paths: Default::default(),
+             active_peers: Default::default(),
++            keepalive_subnet_routers,
++            pinned: Default::default(),
++            peer_pds: Default::default(),
+         })
+     }
+ 
+@@ -100,40 +117,101 @@ impl kameo::Actor for PathDiscoverer {
+ }
+ 
+ impl PathDiscoverer {
+-    async fn publish_best_paths(&self) {
++    /// Peers that carry subnet routes for us (an L3 site-to-site link): their direct paths are kept
++    /// warm so the first packet after an idle period doesn't have to wait for DERP + rediscovery.
++    fn pinned_peers(&self) -> HashSet<PeerId> {
++        if !self.keepalive_subnet_routers {
++            return HashSet::new();
++        }
++
++        let mut out = HashSet::new();
+         self.env
+-            .publish(BestPaths(Arc::new(self.best_paths.clone())))
+-            .await
+-            .unwrap();
++            .kv_store()
++            .Peers
++            .for_each(PD_KV_OWNER, |id, node| {
++                let own = [
++                    ipnet::IpNet::from(node.tailnet_address.ipv4),
++                    ipnet::IpNet::from(node.tailnet_address.ipv6),
++                ];
++                if node
++                    .accepted_routes
++                    .iter()
++                    .any(|r| r.prefix_len() > 0 && !own.contains(r))
++                {
++                    out.insert(*id);
++                }
++            });
++        out
+     }
+-}
+ 
+-impl Message<ActivePeers> for PathDiscoverer {
+-    type Reply = ();
++    /// Spawn/stop per-peer discovery so that it runs for `active ∪ pinned`.
++    async fn reconcile(&mut self, ctx: &mut Context<Self, ()>) {
++        let wanted: HashSet<PeerId> = self.active_peers.union(&self.pinned).copied().collect();
+ 
+-    async fn handle(&mut self, msg: ActivePeers, ctx: &mut Context<Self, Self::Reply>) {
+-        for &to_create in msg.difference(&self.active_peers) {
+-            tracing::trace!(peer_id = ?to_create, "spawning actor for active peer");
++        for &peer in &wanted {
++            let pinned = self.pinned.contains(&peer);
++            let active = self.active_peers.contains(&peer);
++
++            if let Some(aref) = self.peer_pds.get(&peer)
++                && aref.is_alive()
++            {
++                let _ = aref.tell(PeerMode { pinned, active }).await;
++                continue;
++            }
+ 
+-            let aref = PeerPd::supervise(ctx.actor_ref(), (self.env.clone(), to_create))
++            tracing::trace!(peer_id = ?peer, pinned, active, "spawning path discovery for peer");
++            let aref = PeerPd::supervise(ctx.actor_ref(), (self.env.clone(), peer))
+                 .restart_policy(RestartPolicy::Transient)
+                 .spawn()
+                 .await;
+-
+-            aref.wait_for_startup_result().await.unwrap();
++            if aref.wait_for_startup_result().await.is_ok() {
++                let _ = aref.tell(PeerMode { pinned, active }).await;
++                self.peer_pds.insert(peer, aref);
++            }
+         }
+ 
+         let mut any_deleted = false;
+-        for to_delete in self.active_peers.difference(&msg) {
+-            // deletions are handled by the PeerPds themselves
+-            any_deleted = any_deleted || self.best_paths.remove(to_delete).is_some();
+-        }
++        self.peer_pds.retain(|peer, aref| {
++            if wanted.contains(peer) && aref.is_alive() {
++                return true;
++            }
++            aref.kill();
++            any_deleted |= self.best_paths.remove(peer).is_some();
++            false
++        });
+ 
+         if any_deleted {
+             self.publish_best_paths().await;
+         }
++    }
++
++    async fn publish_best_paths(&self) {
++        self.env
++            .publish(BestPaths(Arc::new(self.best_paths.clone())))
++            .await
++            .unwrap();
++    }
++}
+ 
++impl Message<ActivePeers> for PathDiscoverer {
++    type Reply = ();
++
++    async fn handle(&mut self, msg: ActivePeers, ctx: &mut Context<Self, Self::Reply>) {
+         self.active_peers = msg;
++        self.reconcile(ctx).await;
++    }
++}
++
++impl Message<Arc<PeerState>> for PathDiscoverer {
++    type Reply = ();
++
++    async fn handle(&mut self, _msg: Arc<PeerState>, ctx: &mut Context<Self, Self::Reply>) {
++        let pinned = self.pinned_peers();
++        if pinned != self.pinned {
++            tracing::debug!(n_pinned = pinned.len(), "keepalive peer set changed");
++            self.pinned = pinned;
++            self.reconcile(ctx).await;
++        }
+     }
+ }
+ 
+@@ -165,6 +243,21 @@ type TxId = [u8; 12];
+ 
+ const PROBE_PERIOD: Duration = Duration::from_millis(5_000);
+ 
++/// While a pinned peer is idle and has a direct path, ping just that path this often (keeps NAT
++/// mappings on both sides alive; typical UDP NAT timeouts are >= 30s).
++const KEEPALIVE_PERIOD: Duration = Duration::from_secs(20);
++
++/// While a pinned peer is idle, still do a full rediscovery (CallMeMaybe + all endpoints) this
++/// often, to pick up better paths.
++const KEEPALIVE_FULL_PERIOD: Duration = Duration::from_secs(300);
++
++/// Activity/pinning state for a [`PeerPd`], sent by [`PathDiscoverer`].
++#[derive(Clone, Copy, Debug)]
++struct PeerMode {
++    pinned: bool,
++    active: bool,
++}
++
+ /// Duration after which peers' "seen endpoints" are cleaned up if they haven't sent traffic.
+ const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
+ 
+@@ -183,6 +276,16 @@ enum ProbeState {
+ /// Single-peer path discovery agent.
+ struct PeerPd {
+     peer_id: PeerId,
++
++    mode: PeerMode,
++    /// Last best path we published (to only publish changes).
++    published_best: Option<(UnderlayTransportId, DynEndpoint)>,
++    /// Last full probe round (CallMeMaybe + all endpoints).
++    last_full_probe: Option<Instant>,
++    /// In-flight keepalive ping: (tx id, endpoint, sent).
++    keepalive_inflight: Option<(TxId, DynEndpoint, Instant)>,
++    /// Whether the last keepalive ping was answered.
++    keepalive_ok: bool,
+     disco_key: Option<DiscoPublicKey>,
+ 
+     /// Indicates whether we've had enough information to send probes yet.
+@@ -264,12 +367,11 @@ impl PeerPd {
+         }
+ 
+         self.started_probing = true;
++        self.last_full_probe = Some(Instant::now());
+ 
+         self.tx_lookup.clear();
+         self.previous_probe_latencies.clear();
+ 
+-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
+-
+         for (ep, state) in self.current_probes.drain() {
+             let ProbeState::Success { latency, transport } = state else {
+                 tracing::trace!(?ep, "probe did not succeed before next start_probe");
+@@ -281,20 +383,15 @@ impl PeerPd {
+                 .insert((transport, ep), latency);
+         }
+ 
+-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
+-            let best = self
+-                .previous_probe_latencies
+-                .iter()
+-                .min_by_key(|&(_, dur)| dur);
+-
+-            self.env
+-                .publish_noretain(PeerBestPath {
+-                    peer: self.peer_id,
+-                    ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
+-                })
+-                .await
+-                .unwrap();
+-        }
++        // Publish the best path of the round that just ended -- including `None` when nothing
++        // answered, so traffic falls back to DERP instead of black-holing on a dead direct path
++        // (previously only an empty -> non-empty transition was ever published).
++        let best = self
++            .previous_probe_latencies
++            .iter()
++            .min_by_key(|&(_, dur)| dur)
++            .map(|((transport, ep), _latency)| (*transport, ep.clone()));
++        self.publish_best(best).await;
+ 
+         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
+         // already filtered at reception-time by Endpoint::is_disco_coordinator.
+@@ -399,6 +496,111 @@ impl PeerPd {
+         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
+     }
+ 
++    async fn publish_best(&mut self, best: Option<(UnderlayTransportId, DynEndpoint)>) {
++        if best == self.published_best {
++            return;
++        }
++        tracing::debug!(peer_id = %self.peer_id, ?best, "best path changed");
++        self.published_best = best.clone();
++        self.env
++            .publish_noretain(PeerBestPath {
++                peer: self.peer_id,
++                ep: best,
++            })
++            .await
++            .unwrap();
++    }
++
++    /// Light keepalive for an idle pinned peer: one ping to the current direct path.
++    async fn keepalive_ping(&mut self) {
++        let (Some(disco_key), Some((_, ep))) = (self.disco_key, self.published_best.clone()) else {
++            return;
++        };
++
++        let tx_id: TxId = rand::random();
++        let buf = Disco::mk_pkt::<Ping>(
++            Ping::size_with_padding(0),
++            &self.env.keys.disco_keys,
++            &disco_key,
++            |msg| {
++                msg.node_key = self.env.keys.node_keys.public;
++                msg.tx_id = tx_id;
++            },
++        );
++        self.env
++            .publish_noretain(SendDisco { ep: ep.clone(), buf })
++            .await
++            .unwrap();
++        tracing::trace!(peer_id = %self.peer_id, ?ep, "sent keepalive ping");
++        self.keepalive_inflight = Some((tx_id, ep, Instant::now()));
++        self.keepalive_ok = false;
++    }
++
++    /// Periodic tick: full discovery while active; light keepalive while idle-but-pinned.
++    async fn tick(&mut self) {
++        self.gc_seen_endpoints();
++
++        let now = Instant::now();
++
++        if self.mode.active || !self.mode.pinned {
++            self.keepalive_inflight = None;
++            self.start_probes().await;
++            return;
++        }
++
++        // Idle + pinned but no direct path (e.g. hard NAT both sides): rediscover at a slower pace
++        // instead of sending CallMeMaybe over DERP every PROBE_PERIOD forever.
++        if self.published_best.is_none() {
++            if self.last_full_probe.is_none_or(|t| now - t >= KEEPALIVE_PERIOD) {
++                self.start_probes().await;
++            }
++            return;
++        }
++
++        let full_due = self
++            .last_full_probe
++            .is_none_or(|t| now - t >= KEEPALIVE_FULL_PERIOD);
++
++        match &self.keepalive_inflight {
++            // Previous keepalive unanswered within a tick: path may be dead, rediscover.
++            Some((_, _, sent)) if !self.keepalive_ok && now - *sent >= PROBE_PERIOD => {
++                tracing::debug!(peer_id = %self.peer_id, "keepalive ping lost, full rediscovery");
++                self.keepalive_inflight = None;
++                self.start_probes().await;
++            }
++            _ if full_due => {
++                self.keepalive_inflight = None;
++                self.start_probes().await;
++            }
++            Some((_, _, sent)) if now - *sent < KEEPALIVE_PERIOD => {}
++            _ => {
++                // Close the full round that may still be pending so its result is published.
++                if !self.current_probes.is_empty() {
++                    self.start_probes_publish_only().await;
++                }
++                self.keepalive_ping().await;
++            }
++        }
++    }
++
++    /// Fold finished probe results into the published best path without sending new probes.
++    async fn start_probes_publish_only(&mut self) {
++        let best = self
++            .current_probes
++            .iter()
++            .filter_map(|(ep, st)| match st {
++                ProbeState::Success { latency, transport } => Some(((*transport, ep.clone()), *latency)),
++                ProbeState::InFlight { .. } => None,
++            })
++            .min_by_key(|(_, l)| *l)
++            .map(|(p, _)| p);
++        self.current_probes.clear();
++        self.tx_lookup.clear();
++        if best.is_some() {
++            self.publish_best(best).await;
++        }
++    }
++
+     fn gc_seen_endpoints(&mut self) {
+         let now = Instant::now();
+ 
+@@ -440,6 +642,14 @@ impl kameo::Actor for PeerPd {
+         Ok(Self {
+             env,
+             peer_id,
++            mode: PeerMode {
++                pinned: false,
++                active: true,
++            },
++            published_best: None,
++            last_full_probe: None,
++            keepalive_inflight: None,
++            keepalive_ok: false,
+             started_probing: false,
+             previous_probe_latencies: Default::default(),
+             this_node_endpoints: Default::default(),
+@@ -458,8 +668,21 @@ impl Message<ScheduleProbe> for PeerPd {
+     type Reply = ();
+ 
+     async fn handle(&mut self, _: ScheduleProbe, _: &mut Context<Self, Self::Reply>) {
+-        self.gc_seen_endpoints();
+-        self.start_probes().await;
++        self.tick().await;
++    }
++}
++
++impl Message<PeerMode> for PeerPd {
++    type Reply = ();
++
++    async fn handle(&mut self, mode: PeerMode, _: &mut Context<Self, Self::Reply>) {
++        let woke_up = mode.active && !self.mode.active;
++        self.mode = mode;
++        if woke_up {
++            // Traffic resumed: the published (kept-alive) path is used immediately; re-probe now
++            // rather than at the next tick to confirm it / find a better one.
++            self.start_probes().await;
++        }
+     }
+ }
+ 
+@@ -542,6 +765,11 @@ impl Message<ActivePeers> for PeerPd {
+ 
+     async fn handle(&mut self, msg: ActivePeers, ctx: &mut Context<Self, Self::Reply>) {
+         if !msg.contains(&self.peer_id) {
++            if self.mode.pinned {
++                tracing::debug!(peer_id = %self.peer_id, "pinned peer went idle, keeping path alive");
++                self.mode.active = false;
++                return;
++            }
+             tracing::debug!(peer_id = %self.peer_id, "peer went inactive, stopping path discovery");
+             ctx.stop();
+         }
+@@ -567,6 +795,14 @@ impl Message<IncomingDiscoMsg> for PeerPd {
+ 
+         tracing::trace!("got pong");
+ 
++        if let Some((tx, _, _)) = &self.keepalive_inflight
++            && *tx == pong.tx_id
++        {
++            self.keepalive_ok = true;
++            tracing::trace!(peer_id = %self.peer_id, "keepalive pong");
++            return;
++        }
++
+         let Some(ep) = self.tx_lookup.remove(&pong.tx_id) else {
+             tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&pong.tx_id)), "no pong known with this tx id");
+             return;
+@@ -590,5 +826,22 @@ impl Message<IncomingDiscoMsg> for PeerPd {
+             latency: elapsed,
+             transport: msg.transport,
+         };
++
++        // Use a working direct path right away instead of waiting for the round to end, if we
++        // have none yet or this one is faster than the one in use.
++        let better = match &self.published_best {
++            None => true,
++            Some(cur) => {
++                let cur_lat = self
++                    .previous_probe_latencies
++                    .get(&(cur.0, cur.1.clone()))
++                    .copied()
++                    .unwrap_or(Duration::MAX);
++                elapsed < cur_lat && cur.1 != ep
++            }
++        };
++        if better {
++            self.publish_best(Some((msg.transport, ep))).await;
++        }
+     }
+ }
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 31da2f5..c4d46a0 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -34,6 +34,7 @@ usage: tsrsd --state FILE [options]
+   --advertise-routes CIDRS  comma-separated subnets to advertise
+   --accept-routes           install kernel routes for subnets advertised by peers
+   --route-poll SECS         how often to resync peer routes (default: 5)
++  --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
+   --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
+                             marked packets bypass tailnet routes (prevents routing loops)
+   --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
+@@ -54,6 +55,7 @@ struct Args {
+     route_poll: u64,
+     table: String,
+     fwmark: u32,
++    keepalive: bool,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -70,6 +72,7 @@ fn parse_args() -> Result<Args, String> {
+         route_poll: 5,
+         table: "52".into(),
+         fwmark: 0x80000,
++        keepalive: true,
+     };
+ 
+     while let Some(flag) = it.next() {
+@@ -100,6 +103,7 @@ fn parse_args() -> Result<Args, String> {
+                 }
+                 a.table = t;
+             }
++            "--no-keepalive" => a.keepalive = false,
+             "--fwmark" => {
+                 let v = val("--fwmark")?;
+                 a.fwmark = match v.strip_prefix("0x") {
+@@ -211,6 +215,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     config.client_name = Some("tsrsd".into());
+     config.advertise_routes = args.advertise.clone();
+     config.raw_packets = true;
++    config.keepalive_subnet_routers = args.keepalive;
+ 
+     let dev = Arc::new(Device::new(&config, args.auth_key.clone()).await?);
+ 
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index aa92ce3..3d5e053 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -63,6 +63,11 @@ pub struct Config {
+     /// Socket methods such as [`Device::udp_bind`](crate::Device::udp_bind) don't receive traffic
+     /// in this mode.
+     pub raw_packets: bool,
++
++    /// Keep direct paths to peers that advertise subnet routes warm even without traffic
++    /// (light disco ping every 20s once a direct path exists), so the first packet after an idle
++    /// period doesn't wait for DERP and rediscovery. Useful for always-on L3 site links.
++    pub keepalive_subnet_routers: bool,
+ }
+ 
+ impl Config {
+@@ -200,6 +205,7 @@ impl Default for Config {
+             ephemeral: false,
+             advertise_routes: vec![],
+             raw_packets: false,
++            keepalive_subnet_routers: false,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index fcfc6c0..051db11 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -207,6 +207,7 @@ impl Device {
+             auth_key,
+             keys,
+             raw_packets: config.raw_packets,
++            keepalive_subnet_routers: config.keepalive_subnet_routers,
+         });
+ 
+         rt.wait_for_startup_result()
+-- 
+2.56.1
+

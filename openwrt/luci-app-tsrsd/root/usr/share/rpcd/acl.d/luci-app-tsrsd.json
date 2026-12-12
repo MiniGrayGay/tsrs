@@ -1,0 +1,20 @@
+{
+	"luci-app-tsrsd": {
+		"description": "Grant access to tsrsd configuration and status",
+		"read": {
+			"file": {
+				"/usr/libexec/tsrsd-status": [ "exec" ]
+			},
+			"uci": [ "tsrsd" ]
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/tsrsd-relogin": [ "exec" ]
+			},
+			"ubus": {
+				"luci": [ "setInitAction" ]
+			},
+			"uci": [ "tsrsd" ]
+		}
+	}
+}

@@ -1,0 +1,611 @@
+From a3ffaa1d743dbb71b9f298b8608cabdd71df71c1 Mon Sep 17 00:00:00 2001
+From: tsrs-proto <tsrs-proto@localhost>
+Date: Sun, 6 Dec 2026 10:12:25 +0800
+Subject: [PATCH 6/8] Android/old-kernel support: built-in DNS resolver,
+ /dev/tun, busybox ip, throw-route fallback
+
+- ts_util::sockmark: resolve() with optional built-in A-record DNS client (set_dns_servers); all
+  control/DERP/STUN name lookups go through it; SO_MARK failure is non-fatal
+- tsrsd: --dns, auto net.dns1/net.dns2 via getprop when /etc/resolv.conf is missing, --resolve,
+  --ip-cmd; addr replace->add fallback; marked-packet unreachable via table+1 (busybox ip lacks
+  the 'unreachable' rule action); without suppress_prefixlength (kernel < 3.12) keep throw routes
+  for local subnets in the tailnet table
+- tun: fall back to /dev/tun (Android)
+
+Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+---
+ crates/ts_runtime/src/path_discoverer.rs |  23 ++-
+ crates/ts_runtime/src/stunner.rs         |   4 +-
+ crates/tsrsd/src/main.rs                 | 145 ++++++++++++++--
+ crates/tsrsd/src/tun.rs                  |  18 +-
+ crates/utils/ts_util/src/sockmark.rs     | 201 ++++++++++++++++++++++-
+ 5 files changed, 358 insertions(+), 33 deletions(-)
+
+diff --git a/crates/ts_runtime/src/path_discoverer.rs b/crates/ts_runtime/src/path_discoverer.rs
+index 1014e37..45c2097 100644
+--- a/crates/ts_runtime/src/path_discoverer.rs
++++ b/crates/ts_runtime/src/path_discoverer.rs
+@@ -372,6 +372,10 @@ impl PeerPd {
+         self.tx_lookup.clear();
+         self.previous_probe_latencies.clear();
+ 
++        // Whether a probe round was actually in flight. Rounds can be skipped (idle keepalive
++        // mode only pings the current path), and "no results" must not be read as "path dead".
++        let had_round = !self.current_probes.is_empty();
++
+         for (ep, state) in self.current_probes.drain() {
+             let ProbeState::Success { latency, transport } = state else {
+                 tracing::trace!(?ep, "probe did not succeed before next start_probe");
+@@ -386,12 +390,14 @@ impl PeerPd {
+         // Publish the best path of the round that just ended -- including `None` when nothing
+         // answered, so traffic falls back to DERP instead of black-holing on a dead direct path
+         // (previously only an empty -> non-empty transition was ever published).
+-        let best = self
+-            .previous_probe_latencies
+-            .iter()
+-            .min_by_key(|&(_, dur)| dur)
+-            .map(|((transport, ep), _latency)| (*transport, ep.clone()));
+-        self.publish_best(best).await;
++        if had_round {
++            let best = self
++                .previous_probe_latencies
++                .iter()
++                .min_by_key(|&(_, dur)| dur)
++                .map(|((transport, ep), _latency)| (*transport, ep.clone()));
++            self.publish_best(best).await;
++        }
+ 
+         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
+         // already filtered at reception-time by Endpoint::is_disco_coordinator.
+@@ -795,10 +801,13 @@ impl Message<IncomingDiscoMsg> for PeerPd {
+ 
+         tracing::trace!("got pong");
+ 
+-        if let Some((tx, _, _)) = &self.keepalive_inflight
++        if let Some((tx, ep, sent)) = &self.keepalive_inflight
+             && *tx == pong.tx_id
+         {
+             self.keepalive_ok = true;
++            // Keep a latency for the kept-alive path so the next full round compares fairly.
++            self.previous_probe_latencies
++                .insert((msg.transport, ep.clone()), Instant::now() - *sent);
+             tracing::trace!(peer_id = %self.peer_id, "keepalive pong");
+             return;
+         }
+diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
+index 3bb0aba..433d938 100644
+--- a/crates/ts_runtime/src/stunner.rs
++++ b/crates/ts_runtime/src/stunner.rs
+@@ -157,10 +157,10 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
+ 
+         // Loop over these servers separately since we can't hold a kv store iterator over an await point.
+         for host in use_dns {
+-            let addr = tokio::net::lookup_host(host)
++            let addr = ts_util::sockmark::resolve(&host.0, host.1)
+                 .await
+                 .ok()
+-                .and_then(|mut x| x.next());
++                .and_then(|x| x.into_iter().next());
+ 
+             let Some(addr) = addr else {
+                 continue;
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index c4d46a0..f459528 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -34,6 +34,10 @@ usage: tsrsd --state FILE [options]
+   --advertise-routes CIDRS  comma-separated subnets to advertise
+   --accept-routes           install kernel routes for subnets advertised by peers
+   --route-poll SECS         how often to resync peer routes (default: 5)
++  --dns IP[,IP]             DNS servers for control/DERP names (default: system resolver; on Android,
++                            without /etc/resolv.conf, net.dns1/net.dns2 are used automatically)
++  --ip-cmd PATH             iproute2/busybox `ip` binary to use (default: ip from PATH)
++  --resolve HOST            resolve HOST with the configured DNS and exit (diagnostics)
+   --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
+   --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
+                             marked packets bypass tailnet routes (prevents routing loops)
+@@ -56,6 +60,9 @@ struct Args {
+     table: String,
+     fwmark: u32,
+     keepalive: bool,
++    dns: Vec<IpAddr>,
++    ip_cmd: String,
++    resolve: Option<String>,
+ }
+ 
+ fn parse_args() -> Result<Args, String> {
+@@ -73,6 +80,9 @@ fn parse_args() -> Result<Args, String> {
+         table: "52".into(),
+         fwmark: 0x80000,
+         keepalive: true,
++        dns: vec![],
++        ip_cmd: "ip".into(),
++        resolve: None,
+     };
+ 
+     while let Some(flag) = it.next() {
+@@ -104,6 +114,13 @@ fn parse_args() -> Result<Args, String> {
+                 a.table = t;
+             }
+             "--no-keepalive" => a.keepalive = false,
++            "--dns" => {
++                for d in val("--dns")?.split(',').filter(|s| !s.is_empty()) {
++                    a.dns.push(d.parse().map_err(|e| format!("--dns {d}: {e}"))?);
++                }
++            }
++            "--ip-cmd" => a.ip_cmd = val("--ip-cmd")?,
++            "--resolve" => a.resolve = Some(val("--resolve")?),
+             "--fwmark" => {
+                 let v = val("--fwmark")?;
+                 a.fwmark = match v.strip_prefix("0x") {
+@@ -117,15 +134,21 @@ fn parse_args() -> Result<Args, String> {
+         }
+     }
+ 
+-    if a.state.as_os_str().is_empty() {
++    if a.state.as_os_str().is_empty() && a.resolve.is_none() {
+         return Err("--state is required".into());
+     }
+     Ok(a)
+ }
+ 
++static IP_CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++
++fn ip_cmd() -> Command {
++    Command::new(IP_CMD.get().map(String::as_str).unwrap_or("ip"))
++}
++
+ /// Run `ip ARGS...`, logging failures. Returns whether it succeeded.
+ fn ip(args: &[&str]) -> bool {
+-    match Command::new("ip").args(args).output() {
++    match ip_cmd().args(args).output() {
+         Ok(o) if o.status.success() => true,
+         Ok(o) => {
+             tracing::warn!(cmd = ?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "ip failed");
+@@ -140,10 +163,15 @@ fn ip(args: &[&str]) -> bool {
+ 
+ /// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
+ /// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
+-fn rules(add: bool, table: &str, fwmark: u32) {
++///
++/// Returns whether the `suppress_prefixlength` rule could be installed. Kernels < 3.12 (and
++/// busybox `ip`) lack it; then local subnets are protected with `throw` routes in the tailnet
++/// table instead (see [`sync_throw_routes`]).
++fn rules(add: bool, table: &str, fwmark: u32) -> bool {
+     if table == "main" || table == "254" {
+-        return;
++        return true;
+     }
++    let mut suppress_ok = true;
+     let op = if add { "add" } else { "del" };
+     let mark = format!("{fwmark:#x}/0xff0000");
+     for fam in ["-4", "-6"] {
+@@ -154,17 +182,83 @@ fn rules(add: bool, table: &str, fwmark: u32) {
+             }
+         }
+         if fwmark != 0 {
+-            // Our own underlay packets: main table only, never the tailnet table.
++            // Our own underlay packets: main table only, never the tailnet table. If main has no
++            // route, they hit an `unreachable default` in table+1 instead of falling through to
++            // the tailnet table. (A table rather than the `unreachable` rule action: busybox ip
++            // can't express the latter.)
++            let ur_table = unreachable_table(table);
+             ip(&[fam, "rule", op, "pref", "5210", "fwmark", &mark, "lookup", "main"]);
+-            ip(&[fam, "rule", op, "pref", "5250", "fwmark", &mark, "unreachable"]);
++            ip(&[fam, "rule", op, "pref", "5250", "fwmark", &mark, "lookup", &ur_table]);
++            if add {
++                ip_quiet(&[fam, "route", "replace", "unreachable", "default", "table", &ur_table]);
++            } else {
++                ip_quiet(&[fam, "route", "flush", "table", &ur_table]);
++            }
++        }
++        if !ip_quiet(&[fam, "rule", op, "pref", "5230", "lookup", "main", "suppress_prefixlength", "0"])
++            && add
++        {
++            suppress_ok = false;
+         }
+-        ip(&[fam, "rule", op, "pref", "5230", "lookup", "main", "suppress_prefixlength", "0"]);
+         ip(&[fam, "rule", op, "pref", "5270", "lookup", table]);
+     }
++    if add && !suppress_ok {
++        tracing::warn!("ip rule suppress_prefixlength unsupported (kernel < 3.12 or busybox ip); protecting local subnets with throw routes");
++    }
++    suppress_ok
++}
++
++fn unreachable_table(table: &str) -> String {
++    table.parse::<u32>().map(|t| (t + 1).to_string()).unwrap_or_else(|_| "53".into())
++}
++
++/// Keep `throw <local subnet>` routes in the tailnet table so local/LAN destinations fall through
++/// to the main table even without the suppress_prefixlength rule.
++fn sync_throw_routes(table: &str, installed: &mut BTreeSet<IpNet>) {
++    let want: BTreeSet<IpNet> = local_subnets().into_iter().collect();
++    for r in want.difference(installed) {
++        tracing::debug!(route = %r, "adding throw route");
++        ip_quiet(&[family(r), "route", "replace", "throw", &r.to_string(), "table", table]);
++    }
++    for r in installed.difference(&want) {
++        ip_quiet(&[family(r), "route", "del", "throw", &r.to_string(), "table", table]);
++    }
++    *installed = want;
++}
++
++/// `ip addr replace`, falling back to `add` (busybox ip has no `replace`).
++fn addr_set(fam: &str, addr: &str, ifname: &str) {
++    if !ip_quiet(&[fam, "addr", "replace", addr, "dev", ifname]) {
++        ip(&[fam, "addr", "add", addr, "dev", ifname]);
++    }
++}
++
++/// DNS servers to use: --dns, else (no /etc/resolv.conf) Android's net.dns1/net.dns2.
++fn pick_dns(cli: &[IpAddr]) -> Vec<IpAddr> {
++    if !cli.is_empty() {
++        return cli.to_vec();
++    }
++    if std::path::Path::new("/etc/resolv.conf").exists() {
++        return vec![];
++    }
++    let mut out = vec![];
++    for prop in ["net.dns1", "net.dns2"] {
++        // Daemons started via su/smcd may not have /system/bin on PATH.
++        let o = Command::new("getprop")
++            .arg(prop)
++            .output()
++            .or_else(|_| Command::new("/system/bin/getprop").arg(prop).output());
++        if let Ok(o) = o
++            && let Ok(ip) = String::from_utf8_lossy(&o.stdout).trim().parse::<IpAddr>()
++        {
++            out.push(ip);
++        }
++    }
++    out
+ }
+ 
+ fn ip_quiet(args: &[&str]) -> bool {
+-    Command::new("ip")
++    ip_cmd()
+         .args(args)
+         .output()
+         .map(|o| o.status.success())
+@@ -207,6 +301,19 @@ async fn main() {
+ 
+ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ts_util::sockmark::set_socket_mark(args.fwmark);
++    let _ = IP_CMD.set(args.ip_cmd.clone());
++    let dns = pick_dns(&args.dns);
++    if !dns.is_empty() {
++        tracing::info!(servers = ?dns, "using built-in DNS resolver");
++        ts_util::sockmark::set_dns_servers(dns);
++    }
++    if let Some(host) = &args.resolve {
++        let addrs = ts_util::sockmark::resolve(host, 443).await?;
++        for a in addrs {
++            println!("{}", a.ip());
++        }
++        return Ok(());
++    }
+     let mut config = Config::default_with_key_file(&args.state).await?;
+     if let Some(u) = &args.control_url {
+         config.control_server_url = u.clone();
+@@ -238,10 +345,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     let mtu = args.mtu.to_string();
+ 
+     ip(&["link", "set", "dev", &ifname, "mtu", &mtu, "up"]);
+-    ip(&["-4", "addr", "replace", &format!("{v4}/32"), "dev", &ifname]);
+-    ip(&["-6", "addr", "replace", &format!("{v6}/128"), "dev", &ifname]);
++    addr_set("-4", &format!("{v4}/32"), &ifname);
++    addr_set("-6", &format!("{v6}/128"), &ifname);
+     let table = args.table.clone();
+-    rules(true, &table, args.fwmark);
++    let suppress_ok = rules(true, &table, args.fwmark);
++    let need_throw = !suppress_ok && table != "main" && table != "254";
+     ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
+     ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
+ 
+@@ -284,8 +392,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         tracing::error!("raw packet stream ended");
+     });
+ 
+-    // Peer subnet routes -> kernel.
+-    let routes = if args.accept_routes {
++    // Peer subnet routes -> kernel (and throw routes for local subnets on old kernels).
++    let routes = if args.accept_routes || need_throw {
++        let accept_routes = args.accept_routes;
+         let dev = dev.clone();
+         let ifname = ifname.clone();
+         let own = args.advertise.clone();
+@@ -293,7 +402,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         let table = table.clone();
+         Some(tokio::spawn(async move {
+             let mut installed: BTreeSet<IpNet> = BTreeSet::new();
++            let mut throws: BTreeSet<IpNet> = BTreeSet::new();
+             loop {
++                if need_throw {
++                    sync_throw_routes(&table, &mut throws);
++                }
++                if !accept_routes {
++                    tokio::time::sleep(poll).await;
++                    continue;
++                }
+                 match dev.peer_subnet_routes().await {
+                     Ok(list) => {
+                         let want: BTreeSet<IpNet> = list
+@@ -352,7 +469,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+ 
+ /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
+ fn local_subnets() -> Vec<IpNet> {
+-    let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
++    let Ok(out) = ip_cmd().args(["-o", "addr", "show"]).output() else {
+         return vec![];
+     };
+     String::from_utf8_lossy(&out.stdout)
+diff --git a/crates/tsrsd/src/tun.rs b/crates/tsrsd/src/tun.rs
+index 919911c..90116b7 100644
+--- a/crates/tsrsd/src/tun.rs
++++ b/crates/tsrsd/src/tun.rs
+@@ -37,11 +37,19 @@ impl Tun {
+             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad interface name"));
+         }
+ 
+-        let file = OpenOptions::new()
+-            .read(true)
+-            .write(true)
+-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+-            .open("/dev/net/tun")?;
++        // Android ships the node as /dev/tun (no /dev/net/tun unless someone symlinks it).
++        let open = |path: &str| {
++            OpenOptions::new()
++                .read(true)
++                .write(true)
++                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
++                .open(path)
++        };
++        let file = match open("/dev/net/tun") {
++            Ok(f) => f,
++            Err(e) if e.kind() == io::ErrorKind::NotFound => open("/dev/tun")?,
++            Err(e) => return Err(e),
++        };
+ 
+         let mut req = IfReq {
+             name: [0; libc::IFNAMSIZ],
+diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
+index 0e1eefe..dfc00d9 100644
+--- a/crates/utils/ts_util/src/sockmark.rs
++++ b/crates/utils/ts_util/src/sockmark.rs
+@@ -7,7 +7,16 @@
+ //! send marked packets to the main table; [`set_socket_mark`] enables the same here.
+ 
+ use core::sync::atomic::{AtomicU32, Ordering};
+-use std::io;
++use std::{
++    borrow::ToOwned,
++    format,
++    string::{String, ToString},
++    vec,
++    vec::Vec,
++
++    io,
++    net::{IpAddr, Ipv4Addr, SocketAddr},
++};
+ 
+ use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, UdpSocket, lookup_host};
+ 
+@@ -39,7 +48,16 @@ fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
+             core::mem::size_of::<u32>() as libc::socklen_t,
+         )
+     };
+-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
++    if rc != 0 {
++        // Not fatal: without the mark only the loop protection for tailnet routes is lost
++        // (e.g. no CAP_NET_ADMIN, or an emulator that doesn't support SO_MARK).
++        static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++        if !WARNED.swap(true, Ordering::Relaxed) {
++            let e = io::Error::last_os_error();
++            std::eprintln!("warning: setting SO_MARK {mark:#x} failed ({e}); continuing without socket marks");
++        }
++    }
++    Ok(())
+ }
+ 
+ #[cfg(not(target_os = "linux"))]
+@@ -47,10 +65,45 @@ fn apply<S>(_sock: &S) -> io::Result<()> {
+     Ok(())
+ }
+ 
+-/// Like [`TcpStream::connect`], but marks the socket before connecting.
+-pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
++/// Something to connect to: an IP address or a hostname, with a port.
++pub trait Target {
++    /// Split into host (IP literal or name) and port.
++    fn host_port(self) -> (String, u16);
++}
++impl Target for (IpAddr, u16) {
++    fn host_port(self) -> (String, u16) { (self.0.to_string(), self.1) }
++}
++impl Target for (Ipv4Addr, u16) {
++    fn host_port(self) -> (String, u16) { (self.0.to_string(), self.1) }
++}
++impl Target for SocketAddr {
++    fn host_port(self) -> (String, u16) { (self.ip().to_string(), self.port()) }
++}
++impl Target for (&str, u16) {
++    fn host_port(self) -> (String, u16) { (self.0.to_owned(), self.1) }
++}
++impl Target for (String, u16) {
++    fn host_port(self) -> (String, u16) { self }
++}
++/// `"host:port"` / `"[v6]:port"`.
++impl Target for String {
++    fn host_port(self) -> (String, u16) {
++        match self.rsplit_once(':') {
++            Some((h, p)) => (
++                h.trim_start_matches('[').trim_end_matches(']').to_owned(),
++                p.parse().unwrap_or(0),
++            ),
++            None => (self, 0),
++        }
++    }
++}
++
++/// Like [`TcpStream::connect`], but resolves via [`resolve`] and marks the socket before
++/// connecting.
++pub async fn tcp_connect(target: impl Target) -> io::Result<TcpStream> {
++    let (host, port) = target.host_port();
+     let mut last_err = None;
+-    for addr in lookup_host(addr).await? {
++    for addr in resolve(&host, port).await? {
+         let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+         apply(&sock)?;
+         match sock.connect(addr).await {
+@@ -63,9 +116,147 @@ pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
+     }))
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// DNS. musl (and Go's pure resolver) only read /etc/resolv.conf, which some systems lack (e.g.
++// Android keeps its resolvers in net.dns* properties). When servers are set with
++// [`set_dns_servers`], names are resolved by a minimal built-in client (A records over UDP,
++// sent from a marked socket) instead of the libc resolver.
++// ---------------------------------------------------------------------------------------------
++
++static DNS_SERVERS: std::sync::RwLock<Vec<IpAddr>> = std::sync::RwLock::new(Vec::new());
++
++/// Use these DNS servers (port 53) for name resolution instead of the system resolver.
++/// An empty list restores the system resolver.
++pub fn set_dns_servers(servers: Vec<IpAddr>) {
++    *DNS_SERVERS.write().unwrap_or_else(|e| e.into_inner()) = servers;
++}
++
++/// Resolve `host` (IP literal or name) to socket addresses.
++pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
++    if let Ok(ip) = host.parse::<IpAddr>() {
++        return Ok(vec![SocketAddr::new(ip, port)]);
++    }
++    let servers = DNS_SERVERS.read().unwrap_or_else(|e| e.into_inner()).clone();
++    if servers.is_empty() {
++        return Ok(lookup_host((host, port)).await?.collect());
++    }
++    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no DNS servers");
++    for server in servers {
++        match query_a(server, host).await {
++            Ok(ips) if !ips.is_empty() => {
++                return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip.into(), port)).collect());
++            }
++            Ok(_) => last_err = io::Error::new(io::ErrorKind::NotFound, format!("{host}: no A records")),
++            Err(e) => last_err = e,
++        }
++    }
++    Err(last_err)
++}
++
++async fn query_a(server: IpAddr, host: &str) -> io::Result<Vec<Ipv4Addr>> {
++    let id: u16 = std::process::id() as u16 ^ (std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.subsec_nanos() as u16)
++        .unwrap_or(0));
++    let mut q = Vec::with_capacity(64);
++    q.extend_from_slice(&id.to_be_bytes());
++    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, QDCOUNT=1
++    for label in host.trim_end_matches('.').split('.') {
++        if label.is_empty() || label.len() > 63 {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad hostname"));
++        }
++        q.push(label.len() as u8);
++        q.extend_from_slice(label.as_bytes());
++    }
++    q.extend_from_slice(&[0, 0, 1, 0, 1]); // root, QTYPE=A, QCLASS=IN
++
++    let bind: SocketAddr = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().unwrap();
++    let sock = udp_bind(bind).await?;
++    sock.connect((server, 53)).await?;
++    let mut buf = [0u8; 1500];
++    for _attempt in 0..2 {
++        sock.send(&q).await?;
++        let n = match tokio::time::timeout(core::time::Duration::from_secs(2), sock.recv(&mut buf)).await {
++            Ok(r) => r?,
++            Err(_) => continue,
++        };
++        let r = &buf[..n];
++        if n < 12 || r[0..2] != id.to_be_bytes() {
++            continue;
++        }
++        if r[3] & 0x0f != 0 {
++            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{host}: DNS rcode {}", r[3] & 0x0f)));
++        }
++        return Ok(parse_a(r));
++    }
++    Err(io::Error::new(io::ErrorKind::TimedOut, format!("DNS query to {server} timed out")))
++}
++
++fn skip_name(r: &[u8], mut i: usize) -> Option<usize> {
++    loop {
++        let l = *r.get(i)? as usize;
++        if l == 0 {
++            return Some(i + 1);
++        }
++        if l & 0xc0 == 0xc0 {
++            return Some(i + 2);
++        }
++        i += 1 + l;
++    }
++}
++
++fn parse_a(r: &[u8]) -> Vec<Ipv4Addr> {
++    let mut out = Vec::new();
++    let qd = u16::from_be_bytes([r[4], r[5]]) as usize;
++    let an = u16::from_be_bytes([r[6], r[7]]) as usize;
++    let mut i = 12;
++    for _ in 0..qd {
++        let Some(j) = skip_name(r, i) else { return out };
++        i = j + 4;
++    }
++    for _ in 0..an {
++        let Some(j) = skip_name(r, i) else { break };
++        let Some(h) = r.get(j..j + 10) else { break };
++        let (ty, class, len) = (
++            u16::from_be_bytes([h[0], h[1]]),
++            u16::from_be_bytes([h[2], h[3]]),
++            u16::from_be_bytes([h[8], h[9]]) as usize,
++        );
++        let data = j + 10;
++        if ty == 1 && class == 1 && len == 4 && let Some(d) = r.get(data..data + 4) {
++            out.push(Ipv4Addr::new(d[0], d[1], d[2], d[3]));
++        }
++        i = data + len;
++    }
++    out
++}
++
+ /// Like [`UdpSocket::bind`], but marks the socket.
+ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
+     let sock = UdpSocket::bind(addr).await?;
+     apply(&sock)?;
+     Ok(sock)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parse_a_with_compression() {
++        // Response for example.com: header, question, 2 answers (CNAME-less A records, compressed names).
++        let mut r = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0];
++        r.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
++        for ip in [[1u8, 2, 3, 4], [5, 6, 7, 8]] {
++            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
++            r.extend_from_slice(&ip);
++        }
++        assert_eq!(parse_a(&r), vec![Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)]);
++    }
++
++    #[test]
++    fn target_host_port() {
++        assert_eq!("a.b:443".to_string().host_port(), ("a.b".into(), 443));
++        assert_eq!("[::1]:80".to_string().host_port(), ("::1".into(), 80));
++    }
++}
+-- 
+2.56.1
+

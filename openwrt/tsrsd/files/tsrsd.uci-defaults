@@ -1,0 +1,31 @@
+#!/bin/sh
+# Put the tsrsd TUN interface in its own fw4 zone and allow forwarding to/from lan.
+# tsrsd itself never touches the firewall (unlike tailscaled's netfilter mode).
+# Runs once on first install; leaves an existing 'tailscale' zone alone.
+
+uci -q get firewall.tsrsd >/dev/null && exit 0
+for z in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='tailscale'$/\1/p"); do
+	exit 0
+done
+
+tun=$(uci -q get tsrsd.main.tun)
+[ -n "$tun" ] || tun=tsrs0
+
+uci -q batch <<EOF
+set firewall.tsrsd=zone
+set firewall.tsrsd.name='tailscale'
+set firewall.tsrsd.input='ACCEPT'
+set firewall.tsrsd.output='ACCEPT'
+set firewall.tsrsd.forward='ACCEPT'
+set firewall.tsrsd.mtu_fix='1'
+add_list firewall.tsrsd.device='$tun'
+set firewall.tsrsd_to_lan=forwarding
+set firewall.tsrsd_to_lan.src='tailscale'
+set firewall.tsrsd_to_lan.dest='lan'
+set firewall.lan_to_tsrsd=forwarding
+set firewall.lan_to_tsrsd.src='lan'
+set firewall.lan_to_tsrsd.dest='tailscale'
+commit firewall
+EOF
+
+exit 0

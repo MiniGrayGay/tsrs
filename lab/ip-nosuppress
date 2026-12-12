@@ -1,0 +1,7 @@
+#!/bin/sh
+# Pretend to be a kernel < 3.12 / busybox ip: no suppress_prefixlength, no `addr replace`.
+for a in "$@"; do
+  [ "$a" = suppress_prefixlength ] && { echo "Error: argument suppress_prefixlength is wrong" >&2; exit 2; }
+done
+case " $* " in *" addr replace "*) echo "ip: unknown command replace" >&2; exit 1;; esac
+exec ip "$@"
