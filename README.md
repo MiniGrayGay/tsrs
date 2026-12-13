@@ -41,7 +41,7 @@ uci commit tsrsd && /etc/init.d/firewall restart
 logread -e tsrsd
 ```
 
-- 登录不再写在 UCI 里：`tsrsd-login` 把 key 写到 `/var/run/tsrsd/authkey`，tsrsd 用完（登录成功或被拒绝）就删掉。旧配置里的 `auth_key` / `login_mode` 会在下次启动时自动迁移并从配置中删除。
+- 登录不再写在 UCI 里：`tsrsd-login` 把 key 写到 `/var/run/tsrsd/authkey`，tsrsd 用完（登录成功或被拒绝）就删掉。旧配置里的 `auth_key` / `login_mode` 会在下次开机或启动服务时（没启用也会）自动迁移并从配置中删除。
 - `tsrsd-login --new browser|key KEY`：把当前节点身份改名备份，注册成新节点（换账号）。
 - tsrsd 把状态写在 `/var/run/tsrsd/status.json`（`--status-file`），LuCI 从这里读；key 被拒绝时 tsrsd 不再退出重启，而是停在 `key_rejected` 状态，原因一直显示在概览页。
 

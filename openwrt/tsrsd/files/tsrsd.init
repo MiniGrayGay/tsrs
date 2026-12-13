@@ -92,13 +92,17 @@ start_service() {
 	config_get_bool snat main snat_subnet_routes 0
 	config_get port main port 41641
 	config_get_bool open_port main open_port 1
+	config_get state_file main state_file /etc/tsrsd/state.json
+	mkdir -p "$(dirname "$state_file")" "$RUN_DIR"
+	chmod 700 "$(dirname "$state_file")" "$RUN_DIR"
+	# Also while disabled: an old auth_key must not stay in /etc/config/tsrsd (and in backups).
+	migrate_auth_key "$state_file"
 	[ "$enabled" = 1 ] || { sync_snat 0; sync_port 0; rm -f "$STATUS_FILE"; return 0; }
 	sync_snat "$snat" "$tun"
 	if [ "$open_port" = 1 ]; then sync_port "$port"; else sync_port 0; fi
 
 	config_get control_url main control_url ''
 	config_get hostname main hostname ''
-	config_get state_file main state_file /etc/tsrsd/state.json
 	config_get mtu main mtu 1280
 	config_get_bool accept_routes main accept_routes 1
 	config_get table main table 52
@@ -106,10 +110,6 @@ start_service() {
 	config_get extra_ca_file main extra_ca_file ''
 	ROUTES=
 	config_list_foreach main advertise_routes append_route
-
-	mkdir -p "$(dirname "$state_file")" "$RUN_DIR"
-	chmod 700 "$(dirname "$state_file")" "$RUN_DIR"
-	migrate_auth_key "$state_file"
 
 	procd_open_instance
 	procd_set_param command "$PROG" --state "$state_file" --tun "$tun" --mtu "$mtu" --table "$table" --port "$port" \
