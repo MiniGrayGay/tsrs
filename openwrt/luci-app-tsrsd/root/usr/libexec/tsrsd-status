@@ -7,7 +7,8 @@ STATUS_FILE=/var/run/tsrsd/status.json
 KEY_FILE=/var/run/tsrsd/authkey
 TUN=$(uci -q get tsrsd.main.tun); [ -n "$TUN" ] || TUN=tsrs0
 STATE=$(uci -q get tsrsd.main.state_file); [ -n "$STATE" ] || STATE=/etc/tsrsd/state.json
-PID=$(pidof tsrsd | awk '{print $1}')
+# Full path: plain "pidof tsrsd" also matches /etc/init.d/tsrsd while it runs (its comm is "tsrsd").
+PID=$(pidof /usr/sbin/tsrsd | awk '{print $1}')
 
 json_init
 json_add_boolean enabled "$([ "$(uci -q get tsrsd.main.enabled)" = 1 ] && echo 1 || echo 0)"

@@ -7,7 +7,7 @@ case "$n" in ''|*[!0-9]*) n=200 ;; esac
 [ "$n" -gt 5000 ] && n=5000
 pat=tsrsd
 if [ "$2" = current ]; then
-	pid=$(pidof tsrsd | awk '{print $1}')
+	pid=$(pidof /usr/sbin/tsrsd | awk '{print $1}')  # not /etc/init.d/tsrsd (comm "tsrsd" too)
 	[ -n "$pid" ] && pat="tsrsd\[$pid\]"
 fi
 logread -e "$pat" 2>/dev/null | tail -n "$n"
