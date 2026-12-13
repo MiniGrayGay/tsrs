@@ -1,0 +1,173 @@
+From ba4b7e14e009540e4ff27f1518f160ba12039390 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Sun, 13 Dec 2026 14:19:46 +0800
+Subject: [PATCH] tsrsd: clean shutdown while logging in; log the login link
+ once
+
+SIGTERM/SIGINT were only handled once tsrsd was logged in. Stopping it while it was still
+connecting, waiting for the browser login or holding a rejected key killed it with the default
+signal action, so the status file of the dead process stayed behind. Handle both signals from
+the start of run() and race the whole login phase against them.
+
+While waiting for the browser login, the "not authorized; visit the URL" warning was logged
+every 5 s for as long as nobody logged in. Log it once, and again only when the link changes.
+---
+ crates/tsrsd/src/main.rs | 125 ++++++++++++++++++++++-----------------
+ 1 file changed, 72 insertions(+), 53 deletions(-)
+
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 554a682..773bf47 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -387,52 +387,21 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         },
+     );
+ 
+-    let dev = match Device::new(&config, auth_key).await {
+-        Ok(d) => Arc::new(d),
+-        Err(e) => {
+-            reporter.update(|s| s.error = Some(format!("starting: {e}")));
+-            return Err(e.into());
+-        }
++    // Handle SIGTERM/SIGINT from the start: logging in can take long (control unreachable,
++    // waiting for the browser login, key rejected), and a stop meanwhile must still clean up
++    // (status file) instead of killing the process with the default signal action.
++    let mut term = signal(SignalKind::terminate())?;
++    let mut int = signal(SignalKind::interrupt())?;
++    let login = tokio::select! {
++        r = log_in(&config, auth_key, &args, &reporter) => Some(r?),
++        _ = term.recv() => { tracing::info!("SIGTERM"); None }
++        _ = int.recv() => { tracing::info!("SIGINT"); None }
++    };
++    let Some((dev, v4, v6, me)) = login else {
++        reporter.remove();
++        return Ok(());
+     };
+-
+-    loop {
+-        match dev.is_authorized().await {
+-            Ok(AuthState::Authorized) => break,
+-            Ok(AuthState::NotAuthorized(url)) => {
+-                tracing::warn!(%url, "node not authorized; visit the URL to log in");
+-                reporter.update(|s| {
+-                    s.state = State::NeedsLogin;
+-                    s.login_url = Some(url.to_string());
+-                });
+-                tokio::time::sleep(Duration::from_secs(5)).await;
+-            }
+-            Err(tailscale::Error::AuthKeyRejected) => {
+-                tracing::error!(
+-                    "auth key rejected by the control server; log in with a new key or a login link"
+-                );
+-                remove_key_file(&args);
+-                reporter.update(|s| {
+-                    s.state = State::KeyRejected;
+-                    s.login_url = None;
+-                    s.error = Some(KEY_REJECTED.into());
+-                });
+-                // Stay up instead of exiting into a respawn loop, so the reason stays visible.
+-                wait_for_signal().await?;
+-                reporter.remove();
+-                return Ok(());
+-            }
+-            Err(e) => {
+-                reporter.update(|s| s.error = Some(format!("login: {e}")));
+-                return Err(e.into());
+-            }
+-        }
+-    }
+-    remove_key_file(&args);
+-
+-    let v4 = dev.ipv4_addr().await?;
+-    let v6 = dev.ipv6_addr().await?;
+     tracing::info!(%v4, %v6, advertise = ?args.advertise, "authorized");
+-    let me = dev.self_node().await.ok();
+     reporter.update(|s| {
+         s.state = State::Running;
+         s.login_url = None;
+@@ -561,8 +530,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         args.advertise.clone(),
+     ));
+ 
+-    let mut term = signal(SignalKind::terminate())?;
+-    let mut int = signal(SignalKind::interrupt())?;
+     tokio::select! {
+         _ = term.recv() => tracing::info!("SIGTERM"),
+         _ = int.recv() => tracing::info!("SIGINT"),
+@@ -585,14 +552,66 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+ 
+ const KEY_REJECTED: &str = "auth key rejected by the control server (invalid, expired, or a one-off key that was already used)";
+ 
+-async fn wait_for_signal() -> std::io::Result<()> {
+-    let mut term = signal(SignalKind::terminate())?;
+-    let mut int = signal(SignalKind::interrupt())?;
+-    tokio::select! {
+-        _ = term.recv() => tracing::info!("SIGTERM"),
+-        _ = int.recv() => tracing::info!("SIGINT"),
++type LoggedIn = (Arc<Device>, std::net::Ipv4Addr, std::net::Ipv6Addr, Option<NodeInfo>);
++
++/// Start the device and wait until it is logged in. If the auth key is rejected this never
++/// returns: tsrsd stays up with the reason in the status file until it is stopped, instead of
++/// exiting into a respawn loop.
++async fn log_in(
++    config: &Config,
++    auth_key: Option<String>,
++    args: &Args,
++    reporter: &Reporter,
++) -> Result<LoggedIn, Box<dyn std::error::Error>> {
++    let dev = match Device::new(config, auth_key).await {
++        Ok(d) => Arc::new(d),
++        Err(e) => {
++            reporter.update(|s| s.error = Some(format!("starting: {e}")));
++            return Err(e.into());
++        }
++    };
++
++    let mut shown_url = None;
++    loop {
++        match dev.is_authorized().await {
++            Ok(AuthState::Authorized) => break,
++            Ok(AuthState::NotAuthorized(url)) => {
++                // Polled every 5 s: log the link once (and again only when it changes).
++                if shown_url.as_ref() != Some(&url) {
++                    tracing::warn!(%url, "node not authorized; visit the URL to log in");
++                    shown_url = Some(url.clone());
++                }
++                reporter.update(|s| {
++                    s.state = State::NeedsLogin;
++                    s.login_url = Some(url.to_string());
++                });
++                tokio::time::sleep(Duration::from_secs(5)).await;
++            }
++            Err(tailscale::Error::AuthKeyRejected) => {
++                tracing::error!(
++                    "auth key rejected by the control server; log in with a new key or a login link"
++                );
++                remove_key_file(args);
++                reporter.update(|s| {
++                    s.state = State::KeyRejected;
++                    s.login_url = None;
++                    s.error = Some(KEY_REJECTED.into());
++                });
++                // The caller ends this on SIGTERM/SIGINT.
++                std::future::pending::<()>().await;
++            }
++            Err(e) => {
++                reporter.update(|s| s.error = Some(format!("login: {e}")));
++                return Err(e.into());
++            }
++        }
+     }
+-    Ok(())
++    remove_key_file(args);
++
++    let v4 = dev.ipv4_addr().await?;
++    let v6 = dev.ipv6_addr().await?;
++    let me = dev.self_node().await.ok();
++    Ok((dev, v4, v6, me))
+ }
+ 
+ /// Delete the one-off key file: the key was used (accepted or rejected) and isn't needed again.
+-- 
+2.56.1
+
