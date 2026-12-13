@@ -1,12 +1,6 @@
 #!/bin/sh
-# Re-register this node: stop tsrsd, set the current node identity aside, start again.
-# Without an auth key (login_mode=interactive or empty key) tsrsd then prints a login URL
-# (see `logread -e tsrsd` or LuCI). The old node stays in the admin console until deleted there.
-STATE=$(uci -q get tsrsd.main.state_file); [ -n "$STATE" ] || STATE=/etc/tsrsd/state.json
-/etc/init.d/tsrsd stop
-if [ -f "$STATE" ]; then
-	BAK="$STATE.bak-$(date +%Y%m%d%H%M%S)"
-	mv "$STATE" "$BAK" && echo "previous node identity moved to $BAK"
-fi
-/etc/init.d/tsrsd start
-echo "tsrsd restarted"
+# Re-register this node as a new node (kept for compatibility; see tsrsd-login).
+#   tsrsd-relogin               login link
+#   tsrsd-relogin key KEY       auth key
+[ $# -eq 0 ] && set -- browser
+exec /usr/libexec/tsrsd-login --new "$@"

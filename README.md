@@ -12,7 +12,7 @@
 | `patches/` | 对 tailscale-rs 和 kameo 的补丁 |
 | `build.sh` | 从零拉源码、打补丁、交叉编译出静态 musl 程序，放到 `openwrt/tsrsd/prebuilt/` |
 | `pack-luci-apk.sh` | 打 `luci-app-tsrsd`（noarch）。可以传一个 key 文件作为参数，打出输入框预填 key 的测试版，文件名带 `TESTKEY`，不要外传 |
-| `openwrt/luci-app-tsrsd/` | LuCI 界面，位置在"服务 → Tailscale (tsrsd)"：<br>• 运行状态：tailnet 地址、路由表、日志；没登录时显示登录链接按钮<br>• 配置：登录方式（Auth key / 登录链接）、发布的子网、接收对端子网、高级选项<br>• 启动、停止、重启<br>• "重新登录…"：备份旧身份后重新注册 |
+| `openwrt/luci-app-tsrsd/` | LuCI 界面，位置在"服务 → Tailscale (tsrsd)"，分三页：<br>• 概览：连接状态、节点名和 tailnet、地址、密钥过期时间、最近的错误；登录（auth key 或浏览器登录链接）；发布的子网是否已批准、收到的对端子网；启动、停止、重启；"换账号 / 重新登录…"<br>• 设置：基本 / 网络和直连 / 高级，没有登录相关的项<br>• 日志：最近 100–3000 行，可只看当前进程，自动刷新 |
 | `pack-apk.sh` | 不经过 OpenWrt 编译系统，直接打出 25.12 的 apk（未签名，安装时加 `--allow-untrusted`） |
 | `openwrt/tsrsd/` | OpenWrt/ImmortalWrt 包：Makefile、procd init 脚本、UCI 配置、用于建立 fw4 区域的 uci-defaults |
 | `dist/` | 已打好的 apk：`aarch64_cortex-a53`（filogic，31.1 用这个）、`aarch64_generic`（armsr，测试用） |
@@ -35,12 +35,15 @@
 
 ```sh
 apk add --allow-untrusted tsrsd-0.1.0-r1-aarch64_cortex-a53.apk   # 依赖 kmod-tun 和 ip-full
-uci set tsrsd.main.enabled=1
-uci set tsrsd.main.auth_key='tskey-...'            # 只在首次登录时需要，之后可以清空
 uci add_list tsrsd.main.advertise_routes='192.168.31.0/24'
-uci commit tsrsd && /etc/init.d/firewall restart && /etc/init.d/tsrsd restart
+uci commit tsrsd && /etc/init.d/firewall restart
+/usr/libexec/tsrsd-login key tskey-...             # 或 tsrsd-login browser，然后在 LuCI 概览页打开登录链接
 logread -e tsrsd
 ```
+
+- 登录不再写在 UCI 里：`tsrsd-login` 把 key 写到 `/var/run/tsrsd/authkey`，tsrsd 用完（登录成功或被拒绝）就删掉。旧配置里的 `auth_key` / `login_mode` 会在下次启动时自动迁移并从配置中删除。
+- `tsrsd-login --new browser|key KEY`：把当前节点身份改名备份，注册成新节点（换账号）。
+- tsrsd 把状态写在 `/var/run/tsrsd/status.json`（`--status-file`），LuCI 从这里读；key 被拒绝时 tsrsd 不再退出重启，而是停在 `key_rejected` 状态，原因一直显示在概览页。
 
 - 安装时 uci-defaults 会新建 fw4 区域 `tailscale`（设备 `tsrs0`，input/forward 均 ACCEPT，打开 mtu_fix），以及 lan↔tailscale 的转发。tsrsd 自己不改防火墙。
 - 默认 TUN 设备名是 `tsrs0`，可以和现有的 Go tailscaled（`tailscale0`）同时存在，方便平滑迁移。

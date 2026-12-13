@@ -20,6 +20,7 @@ I=$T/idir; A=$T/adir; mkdir -p "$I" "$A"
 
 install -Dm755 "$PKG/prebuilt/tsrsd-$ARCH"        "$I/usr/sbin/tsrsd"
 install -Dm755 "$PKG/files/tsrsd.init"            "$I/etc/init.d/tsrsd"
+install -Dm755 "$PKG/files/tsrsd-login"           "$I/usr/libexec/tsrsd-login"
 install -Dm755 "$PKG/files/tsrsd-relogin"         "$I/usr/libexec/tsrsd-relogin"
 install -Dm600 "$PKG/files/tsrsd.config"          "$I/etc/config/tsrsd"
 install -Dm755 "$PKG/files/tsrsd.uci-defaults"    "$I/etc/uci-defaults/90-tsrsd-firewall"

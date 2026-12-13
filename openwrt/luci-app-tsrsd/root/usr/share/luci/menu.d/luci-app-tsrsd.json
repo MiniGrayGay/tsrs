@@ -3,12 +3,35 @@
 		"title": "Tailscale (tsrsd)",
 		"order": 60,
 		"action": {
-			"type": "view",
-			"path": "tsrsd"
+			"type": "firstchild"
 		},
 		"depends": {
 			"acl": [ "luci-app-tsrsd" ],
 			"uci": { "tsrsd": true }
+		}
+	},
+	"admin/services/tsrsd/overview": {
+		"title": "概览",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "tsrsd/overview"
+		}
+	},
+	"admin/services/tsrsd/settings": {
+		"title": "设置",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "tsrsd/settings"
+		}
+	},
+	"admin/services/tsrsd/log": {
+		"title": "日志",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "tsrsd/log"
 		}
 	}
 }

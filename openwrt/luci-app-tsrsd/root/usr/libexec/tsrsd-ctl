@@ -1,0 +1,15 @@
+#!/bin/sh
+# Start/stop tsrsd for luci-app-tsrsd. Stop also turns it off (enabled=0), so it stays stopped
+# across "Save & Apply" and reboots; start turns it on.
+#   tsrsd-ctl start|stop|restart
+set_enabled() {
+	[ "$(uci -q get tsrsd.main.enabled)" = "$1" ] && return
+	uci set tsrsd.main.enabled="$1"
+	uci commit tsrsd
+}
+case "$1" in
+	start) set_enabled 1; /etc/init.d/tsrsd start ;;
+	stop) set_enabled 0; /etc/init.d/tsrsd stop ;;
+	restart) set_enabled 1; /etc/init.d/tsrsd restart ;;
+	*) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
+esac

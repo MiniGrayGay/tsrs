@@ -1,0 +1,463 @@
+From e015702f1202499f97bae6aeecb34ff66d47d282 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Sun, 13 Dec 2026 05:42:37 +0000
+Subject: [PATCH] tsrsd: status file, one-off auth key file, keep watching the
+ login
+
+--status-file FILE: JSON status for front ends (LuCI): state (connecting, needs_login,
+key_rejected, running, expired), login link, last error, node name, tailnet, addresses,
+node key expiry, advertised/approved subnets, installed peer routes. Rewritten on change
+and every 30s, removed on clean exit.
+
+--auth-key-file FILE: one-off auth key; the file is deleted once the key was used, so the
+key never has to stay in the config or in the process environment.
+
+A rejected auth key no longer exits into a respawn loop: tsrsd stays up with state
+key_rejected so the reason is visible.
+
+After startup, every 30s: refresh self node info, mark the node key as expired once its
+expiry passes (and running again if extended), and pick up a new login link if the runtime
+has to register again.
+---
+ Cargo.lock                 |   2 +
+ crates/tsrsd/Cargo.toml    |   2 +
+ crates/tsrsd/src/main.rs   | 180 +++++++++++++++++++++++++++++++++++--
+ crates/tsrsd/src/status.rs | 123 +++++++++++++++++++++++++
+ 4 files changed, 302 insertions(+), 5 deletions(-)
+ create mode 100644 crates/tsrsd/src/status.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 22d6c89..f459b25 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6708,6 +6708,8 @@ version = "0.8.0"
+ dependencies = [
+  "ipnet",
+  "libc",
++ "serde",
++ "serde_json",
+  "tailscale",
+  "tokio",
+  "tracing",
+diff --git a/crates/tsrsd/Cargo.toml b/crates/tsrsd/Cargo.toml
+index bc55cec..921fc27 100644
+--- a/crates/tsrsd/Cargo.toml
++++ b/crates/tsrsd/Cargo.toml
+@@ -14,4 +14,6 @@ ts_util = { workspace = true, features = ["net"] }
+ libc = "0.2"
+ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time", "signal"] }
+ tracing.workspace = true
++serde.workspace = true
++serde_json.workspace = true
+ tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 5022db9..554a682 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -7,6 +7,7 @@
+ //!
+ //! The kernel does forwarding, NAT and firewalling; enable `net.ipv4.ip_forward` yourself.
+ 
++mod status;
+ mod tun;
+ 
+ use std::{
+@@ -19,7 +20,8 @@ use std::{
+ };
+ 
+ use ipnet::IpNet;
+-use tailscale::{AuthState, Config, Device};
++use status::{Reporter, State, Status};
++use tailscale::{AuthState, Config, Device, NodeInfo};
+ use tokio::signal::unix::{SignalKind, signal};
+ 
+ const USAGE: &str = "\
+@@ -28,6 +30,9 @@ usage: tsrsd --state FILE [options]
+   --state FILE              key/state file (created if missing)
+   --control-url URL         control server (default: Tailscale SaaS)
+   --auth-key KEY            auth key (or env TS_AUTH_KEY)
++  --auth-key-file FILE      read a one-off auth key from FILE (if no key is given otherwise);
++                            FILE is deleted once the key was used (accepted or rejected)
++  --status-file FILE        keep a JSON status file there (for LuCI); removed on clean exit
+   --hostname NAME           requested hostname
+   --tun NAME                TUN interface name (default: tailscale0)
+   --mtu N                   TUN MTU (default: 1280)
+@@ -54,6 +59,8 @@ struct Args {
+     state: PathBuf,
+     control_url: Option<url::Url>,
+     auth_key: Option<String>,
++    auth_key_file: Option<PathBuf>,
++    status_file: Option<PathBuf>,
+     hostname: Option<String>,
+     tun: String,
+     mtu: u32,
+@@ -76,6 +83,8 @@ fn parse_args() -> Result<Args, String> {
+         state: PathBuf::new(),
+         control_url: None,
+         auth_key: std::env::var("TS_AUTH_KEY").ok().filter(|s| !s.is_empty()),
++        auth_key_file: None,
++        status_file: None,
+         hostname: None,
+         tun: "tailscale0".into(),
+         mtu: 1280,
+@@ -100,6 +109,8 @@ fn parse_args() -> Result<Args, String> {
+                 a.control_url = Some(val("--control-url")?.parse().map_err(|e| format!("--control-url: {e}"))?)
+             }
+             "--auth-key" => a.auth_key = Some(val("--auth-key")?),
++            "--auth-key-file" => a.auth_key_file = Some(val("--auth-key-file")?.into()),
++            "--status-file" => a.status_file = Some(val("--status-file")?.into()),
+             "--hostname" => a.hostname = Some(val("--hostname")?),
+             "--tun" => a.tun = val("--tun")?,
+             "--mtu" => a.mtu = val("--mtu")?.parse().map_err(|e| format!("--mtu: {e}"))?,
+@@ -356,21 +367,82 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     config.keepalive_subnet_routers = args.keepalive;
+     config.udp_port = args.port;
+ 
+-    let dev = Arc::new(Device::new(&config, args.auth_key.clone()).await?);
++    // A one-off key handed over by a front end (LuCI) in a file, so it never sits in the config.
++    let mut auth_key = args.auth_key.clone();
++    if auth_key.is_none()
++        && let Some(p) = &args.auth_key_file
++        && let Ok(k) = std::fs::read_to_string(p)
++        && !k.trim().is_empty()
++    {
++        auth_key = Some(k.trim().to_owned());
++    }
++
++    let reporter = Reporter::new(
++        args.status_file.clone(),
++        Status {
++            pid: std::process::id(),
++            control_url: config.control_server_url.to_string(),
++            advertised: args.advertise.iter().map(ToString::to_string).collect(),
++            ..Default::default()
++        },
++    );
++
++    let dev = match Device::new(&config, auth_key).await {
++        Ok(d) => Arc::new(d),
++        Err(e) => {
++            reporter.update(|s| s.error = Some(format!("starting: {e}")));
++            return Err(e.into());
++        }
++    };
+ 
+     loop {
+-        match dev.is_authorized().await? {
+-            AuthState::Authorized => break,
+-            AuthState::NotAuthorized(url) => {
++        match dev.is_authorized().await {
++            Ok(AuthState::Authorized) => break,
++            Ok(AuthState::NotAuthorized(url)) => {
+                 tracing::warn!(%url, "node not authorized; visit the URL to log in");
++                reporter.update(|s| {
++                    s.state = State::NeedsLogin;
++                    s.login_url = Some(url.to_string());
++                });
+                 tokio::time::sleep(Duration::from_secs(5)).await;
+             }
++            Err(tailscale::Error::AuthKeyRejected) => {
++                tracing::error!(
++                    "auth key rejected by the control server; log in with a new key or a login link"
++                );
++                remove_key_file(&args);
++                reporter.update(|s| {
++                    s.state = State::KeyRejected;
++                    s.login_url = None;
++                    s.error = Some(KEY_REJECTED.into());
++                });
++                // Stay up instead of exiting into a respawn loop, so the reason stays visible.
++                wait_for_signal().await?;
++                reporter.remove();
++                return Ok(());
++            }
++            Err(e) => {
++                reporter.update(|s| s.error = Some(format!("login: {e}")));
++                return Err(e.into());
++            }
+         }
+     }
++    remove_key_file(&args);
+ 
+     let v4 = dev.ipv4_addr().await?;
+     let v6 = dev.ipv6_addr().await?;
+     tracing::info!(%v4, %v6, advertise = ?args.advertise, "authorized");
++    let me = dev.self_node().await.ok();
++    reporter.update(|s| {
++        s.state = State::Running;
++        s.login_url = None;
++        s.error = None;
++        s.ipv4 = Some(v4.to_string());
++        s.ipv6 = Some(v6.to_string());
++        if let Some(me) = &me {
++            apply_self(s, me, &args.advertise);
++        }
++    });
+ 
+     let tun = Arc::new(tun::Tun::open(&args.tun)?);
+     let ifname = tun.name().to_owned();
+@@ -432,6 +504,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         let own = args.advertise.clone();
+         let poll = Duration::from_secs(args.route_poll.max(1));
+         let table = table.clone();
++        let reporter = reporter.clone();
+         Some(tokio::spawn(async move {
+             let mut installed: BTreeSet<IpNet> = BTreeSet::new();
+             let mut throws: BTreeSet<IpNet> = BTreeSet::new();
+@@ -469,6 +542,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+                             ip(&[family(r), "route", "del", &r.to_string(), "dev", &ifname, "table", &table]);
+                         }
+                         installed = want;
++                        reporter.update(|s| {
++                            s.peer_routes = installed.iter().map(ToString::to_string).collect()
++                        });
+                     }
+                     Err(e) => tracing::warn!(error = %e, "querying peer routes"),
+                 }
+@@ -479,6 +555,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         None
+     };
+ 
++    let watch = tokio::spawn(watch_auth(
++        dev.clone(),
++        reporter.clone(),
++        args.advertise.clone(),
++    ));
++
+     let mut term = signal(SignalKind::terminate())?;
+     let mut int = signal(SignalKind::interrupt())?;
+     tokio::select! {
+@@ -488,6 +570,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         _ = down => tracing::error!("tun writer stopped"),
+     }
+ 
++    watch.abort();
++    reporter.remove();
+     if let Some(r) = routes {
+         r.abort();
+     }
+@@ -499,6 +583,92 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     Ok(())
+ }
+ 
++const KEY_REJECTED: &str = "auth key rejected by the control server (invalid, expired, or a one-off key that was already used)";
++
++async fn wait_for_signal() -> std::io::Result<()> {
++    let mut term = signal(SignalKind::terminate())?;
++    let mut int = signal(SignalKind::interrupt())?;
++    tokio::select! {
++        _ = term.recv() => tracing::info!("SIGTERM"),
++        _ = int.recv() => tracing::info!("SIGINT"),
++    }
++    Ok(())
++}
++
++/// Delete the one-off key file: the key was used (accepted or rejected) and isn't needed again.
++fn remove_key_file(args: &Args) {
++    if let Some(p) = &args.auth_key_file
++        && std::fs::remove_file(p).is_ok()
++    {
++        tracing::info!(path = ?p, "removed one-off auth key file");
++    }
++}
++
++/// Copy what the control server says about this node into the status.
++fn apply_self(s: &mut Status, me: &NodeInfo, advertise: &[IpNet]) {
++    s.hostname = Some(me.hostname.clone()).filter(|h| !h.is_empty());
++    s.tailnet = me.tailnet.clone();
++    // Go's zero time (0001-01-01) means "key expiry disabled".
++    s.key_expiry = me
++        .node_key_expiry
++        .map(|t| t.timestamp())
++        .filter(|&t| t > 946_684_800);
++    s.approved = advertise
++        .iter()
++        .filter(|a| me.accepted_routes.iter().any(|r| r.trunc().contains(*a)))
++        .map(ToString::to_string)
++        .collect();
++}
++
++/// Keep watching the login after startup: refresh name/expiry/approved routes, notice an expired
++/// node key, and pick up a new login link if the runtime has to register again (node deleted or
++/// expired in the admin console).
++async fn watch_auth(dev: Arc<Device>, rep: Reporter, advertise: Vec<IpNet>) {
++    let t = Duration::from_secs(5);
++    loop {
++        tokio::time::sleep(Duration::from_secs(30)).await;
++        if let Ok(Ok(me)) = tokio::time::timeout(t, dev.self_node()).await {
++            rep.update(|s| apply_self(s, &me, &advertise));
++        }
++        match tokio::time::timeout(t, dev.is_authorized()).await {
++            Ok(Ok(AuthState::NotAuthorized(url))) => {
++                if rep.get().login_url.as_deref() != Some(url.as_str()) {
++                    tracing::warn!(%url, "node no longer authorized; visit the URL to log in again");
++                }
++                rep.update(|s| {
++                    s.state = State::NeedsLogin;
++                    s.login_url = Some(url.to_string());
++                });
++            }
++            Ok(Err(tailscale::Error::AuthKeyRejected)) => rep.update(|s| {
++                s.state = State::KeyRejected;
++                s.login_url = None;
++                s.error = Some(KEY_REJECTED.into());
++            }),
++            Ok(Ok(AuthState::Authorized)) => rep.update(|s| {
++                if matches!(s.state, State::NeedsLogin | State::KeyRejected) {
++                    s.state = State::Running;
++                    s.login_url = None;
++                    s.error = None;
++                }
++            }),
++            // Control unreachable: keep the last known state.
++            _ => {}
++        }
++        let st = rep.get();
++        let expired = st.key_expiry.is_some_and(|e| e <= status::now());
++        if expired && st.state == State::Running {
++            tracing::warn!("node key expired; peers will drop this node until it logs in again");
++            rep.update(|s| s.state = State::Expired);
++        } else if !expired && st.state == State::Expired {
++            // Expiry extended or disabled in the admin console.
++            tracing::info!("node key valid again");
++            rep.update(|s| s.state = State::Running);
++        }
++        rep.touch();
++    }
++}
++
+ /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
+ fn local_subnets() -> Vec<IpNet> {
+     let Ok(out) = ip_cmd().args(["-o", "addr", "show"]).output() else {
+diff --git a/crates/tsrsd/src/status.rs b/crates/tsrsd/src/status.rs
+new file mode 100644
+index 0000000..c4aaa42
+--- /dev/null
++++ b/crates/tsrsd/src/status.rs
+@@ -0,0 +1,123 @@
++//! Machine-readable status for front ends (LuCI): a small JSON file, rewritten atomically
++//! whenever something changes. tsrsd has no local API; this is the only status interface.
++
++use std::{
++    path::PathBuf,
++    sync::{Arc, Mutex},
++    time::{SystemTime, UNIX_EPOCH},
++};
++
++use serde::Serialize;
++
++/// Where tsrsd is in its life cycle.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
++#[serde(rename_all = "snake_case")]
++pub enum State {
++    /// Started, waiting for the control server (network down, server unreachable, ...).
++    #[default]
++    Connecting,
++    /// Not authorized: `login_url` has the interactive login link.
++    NeedsLogin,
++    /// The auth key was rejected (invalid, expired or an already-used one-off key).
++    KeyRejected,
++    /// Registered and passing traffic.
++    Running,
++    /// Registered, but the node key has expired: peers drop this node until it logs in again.
++    Expired,
++}
++
++#[derive(Debug, Clone, Default, Serialize)]
++pub struct Status {
++    pub pid: u32,
++    pub state: State,
++    pub control_url: String,
++    pub login_url: Option<String>,
++    /// Last problem worth showing to a user (auth key rejected, ...).
++    pub error: Option<String>,
++    /// Name the control server gave this node.
++    pub hostname: Option<String>,
++    pub tailnet: Option<String>,
++    pub ipv4: Option<String>,
++    pub ipv6: Option<String>,
++    /// Node key expiry, unix seconds; `None` = never expires (or not known yet).
++    pub key_expiry: Option<i64>,
++    /// Subnets this node advertises.
++    pub advertised: Vec<String>,
++    /// Advertised subnets the control server approved (in the self node's allowed IPs).
++    pub approved: Vec<String>,
++    /// Peer subnet routes currently installed in the kernel.
++    pub peer_routes: Vec<String>,
++    /// When this file was last written, unix seconds.
++    pub updated: i64,
++}
++
++pub fn now() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs() as i64)
++        .unwrap_or(0)
++}
++
++/// Shared status plus the file it is mirrored to (no file: updates are kept in memory only).
++#[derive(Clone)]
++pub struct Reporter {
++    inner: Arc<Mutex<Status>>,
++    path: Option<PathBuf>,
++}
++
++impl Reporter {
++    pub fn new(path: Option<PathBuf>, init: Status) -> Self {
++        let r = Self {
++            inner: Arc::new(Mutex::new(init)),
++            path,
++        };
++        r.update(|_| {});
++        r
++    }
++
++    pub fn get(&self) -> Status {
++        self.inner.lock().unwrap().clone()
++    }
++
++    /// Apply `f`; rewrite the file if anything changed (the timestamp alone doesn't count).
++    pub fn update(&self, f: impl FnOnce(&mut Status)) {
++        let mut st = self.inner.lock().unwrap();
++        let before = serde_json::to_string(&*st).unwrap_or_default();
++        f(&mut st);
++        let after = serde_json::to_string(&*st).unwrap_or_default();
++        if before == after && st.updated != 0 {
++            return;
++        }
++        st.updated = now();
++        self.write(&st);
++    }
++
++    /// Rewrite the file even if nothing changed (a heartbeat, so readers can spot a stale file).
++    pub fn touch(&self) {
++        let mut st = self.inner.lock().unwrap();
++        st.updated = now();
++        self.write(&st);
++    }
++
++    fn write(&self, st: &Status) {
++        let Some(path) = &self.path else { return };
++        let Ok(json) = serde_json::to_vec_pretty(st) else {
++            return;
++        };
++        if let Some(dir) = path.parent() {
++            let _ = std::fs::create_dir_all(dir);
++        }
++        let tmp = path.with_extension("tmp");
++        let res = std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, path));
++        if let Err(e) = res {
++            tracing::debug!(path = ?path, error = %e, "writing status file");
++        }
++    }
++
++    /// Remove the file (clean shutdown: a missing file means "not running").
++    pub fn remove(&self) {
++        if let Some(path) = &self.path {
++            let _ = std::fs::remove_file(path);
++        }
++    }
++}
+-- 
+2.43.0
+

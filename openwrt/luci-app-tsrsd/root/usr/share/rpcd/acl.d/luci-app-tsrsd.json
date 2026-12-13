@@ -3,16 +3,15 @@
 		"description": "Grant access to tsrsd configuration and status",
 		"read": {
 			"file": {
-				"/usr/libexec/tsrsd-status": [ "exec" ]
+				"/usr/libexec/tsrsd-status": [ "exec" ],
+				"/usr/libexec/tsrsd-log": [ "exec" ]
 			},
 			"uci": [ "tsrsd" ]
 		},
 		"write": {
 			"file": {
-				"/usr/libexec/tsrsd-relogin": [ "exec" ]
-			},
-			"ubus": {
-				"luci": [ "setInitAction" ]
+				"/usr/libexec/tsrsd-ctl": [ "exec" ],
+				"/usr/libexec/tsrsd-login": [ "exec" ]
 			},
 			"uci": [ "tsrsd" ]
 		}

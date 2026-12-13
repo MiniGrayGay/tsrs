@@ -1,0 +1,47 @@
+#!/bin/sh
+# Log tsrsd in (used by LuCI, works from a shell too).
+#   tsrsd-login [--new] browser     start without a key; the login link shows in LuCI
+#                                   (or: logread -e tsrsd | grep 'not authorized')
+#   tsrsd-login [--new] key KEY     log in with a one-off auth key (tskey-auth-...); the key goes
+#                                   to /var/run/tsrsd/authkey and tsrsd deletes it once used
+# --new: register as a new node: set the current node identity (state file) aside first. The
+#        old node stays in the admin console until deleted there.
+# Also turns tsrsd on (tsrsd.main.enabled=1).
+KEY_FILE=/var/run/tsrsd/authkey
+
+new=0
+[ "$1" = --new ] && { new=1; shift; }
+mode=$1 key=$2
+case "$mode" in
+	browser) ;;
+	key)
+		case "$key" in
+			tskey-*) ;;
+			*) echo "not an auth key (expected tskey-...)" >&2; exit 2 ;;
+		esac ;;
+	*) sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
+
+STATE=$(uci -q get tsrsd.main.state_file); [ -n "$STATE" ] || STATE=/etc/tsrsd/state.json
+
+/etc/init.d/tsrsd stop
+if [ "$new" = 1 ] && [ -f "$STATE" ]; then
+	BAK="$STATE.bak-$(date +%Y%m%d%H%M%S)"
+	mv "$STATE" "$BAK" && echo "previous node identity moved to $BAK"
+fi
+
+mkdir -p "${KEY_FILE%/*}" && chmod 700 "${KEY_FILE%/*}"
+if [ "$mode" = key ]; then
+	( umask 077; printf '%s\n' "$key" > "$KEY_FILE" )
+	echo "logging in with the auth key"
+else
+	rm -f "$KEY_FILE"
+	echo "logging in with a login link (approve it in the browser)"
+fi
+
+if [ "$(uci -q get tsrsd.main.enabled)" != 1 ]; then
+	uci set tsrsd.main.enabled=1
+	uci commit tsrsd
+fi
+/etc/init.d/tsrsd start
+echo "tsrsd started"

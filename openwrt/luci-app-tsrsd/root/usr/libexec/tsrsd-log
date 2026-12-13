@@ -1,0 +1,13 @@
+#!/bin/sh
+# tsrsd log lines for luci-app-tsrsd.
+#   tsrsd-log [LINES] [current]   last LINES lines (default 200, max 5000);
+#                                 'current': only the running tsrsd process
+n=${1:-200}
+case "$n" in ''|*[!0-9]*) n=200 ;; esac
+[ "$n" -gt 5000 ] && n=5000
+pat=tsrsd
+if [ "$2" = current ]; then
+	pid=$(pidof tsrsd | awk '{print $1}')
+	[ -n "$pid" ] && pat="tsrsd\[$pid\]"
+fi
+logread -e "$pat" 2>/dev/null | tail -n "$n"

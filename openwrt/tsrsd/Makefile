@@ -10,7 +10,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=tsrsd
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=BSD-3-Clause
 PKG_LICENSE_FILES:=LICENSE
 
@@ -42,6 +42,7 @@ define Package/tsrsd/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/libexec $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./prebuilt/tsrsd-$(ARCH) $(1)/usr/sbin/tsrsd
 	$(INSTALL_BIN) ./files/tsrsd.init $(1)/etc/init.d/tsrsd
+	$(INSTALL_BIN) ./files/tsrsd-login $(1)/usr/libexec/tsrsd-login
 	$(INSTALL_BIN) ./files/tsrsd-relogin $(1)/usr/libexec/tsrsd-relogin
 	$(INSTALL_CONF) ./files/tsrsd.config $(1)/etc/config/tsrsd
 	$(INSTALL_BIN) ./files/tsrsd.uci-defaults $(1)/etc/uci-defaults/90-tsrsd-firewall
