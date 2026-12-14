@@ -23,6 +23,11 @@ function getStatus() {
 		st.d = (d && st.running && String(d.pid) === String(st.pid)) ? d : null;
 		st.last = (d && !st.d) ? d : null;
 		st.now = +st.now || Math.floor(Date.now() / 1000);
+		// Name of the logged-in identity from tsrsd's marker file (also known while stopped).
+		try { st.nodeInfo = st.node ? JSON.parse(st.node) : null; }
+		catch (e) { st.nodeInfo = null; }
+		try { st.backupInfo = st.backup_node ? JSON.parse(st.backup_node) : null; }
+		catch (e) { st.backupInfo = null; }
 		return st;
 	}).catch(function() { return {}; });
 }
@@ -56,6 +61,41 @@ function fmtDate(sec) {
 	return new Date(sec * 1000).toLocaleString();
 }
 
+/* "20261213153012" (backup name) -> "2026-12-13 15:30:12" */
+function fmtStamp(s) {
+	var m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/.exec(s || '');
+	return m ? '%s-%s-%s %s:%s:%s'.format(m[1], m[2], m[3], m[4], m[5], m[6]) : (s || '');
+}
+
+function fmtDur(sec) {
+	if (sec < 90) return _('%d 秒').format(sec);
+	if (sec < 5400) return _('%d 分钟').format(Math.round(sec / 60));
+	if (sec < 172800) return _('%d 小时').format(Math.round(sec / 3600));
+	return _('%d 天').format(Math.round(sec / 86400));
+}
+
+function fmtAgo(sec) {
+	return _('%s前').format(fmtDur(sec));
+}
+
+function nodeName(n) {
+	return n && n.hostname ? n.hostname + (n.tailnet ? '  (' + n.tailnet + ')' : '') : '';
+}
+
+/* tsrsd rewrites its status file at least every 30 s; this much older means it is stuck. */
+var STALE_SECS = 90;
+/* Still connecting after this long: say what to check. */
+var SLOW_CONNECT_SECS = 30;
+
+function stale(st) {
+	return st.d && st.d.updated && (st.now - st.d.updated) > STALE_SECS;
+}
+
+/* States in which the node is logged in. */
+function loggedIn(d) {
+	return d && (d.state === 'running' || d.state === 'expired' || d.state === 'disconnected');
+}
+
 function badge(text, color) {
 	return E('span', { 'style': 'color:' + color + ';font-weight:bold' }, [ text ]);
 }
@@ -76,11 +116,17 @@ function phase(st) {
 		return st.enabled ? [ _('未运行（启动失败或正在重启）'), RED ] : [ _('已停止'), GREY ];
 	if (!d)
 		return [ _('运行中，启动中……'), AMBER ];
+	if (stale(st))
+		return [ _('tsrsd 没有响应（状态已经 %s没更新）').format(fmtDur(st.now - d.updated)), RED ];
 	switch (d.state) {
-	case 'connecting': return [ st.key_pending ? _('正在用 auth key 登录……') : _('正在连接控制服务器……'), AMBER ];
+	case 'connecting':
+		var wait = d.started ? st.now - d.started : 0;
+		var what = st.key_pending ? _('正在用 auth key 登录') : _('正在连接控制服务器');
+		return wait > SLOW_CONNECT_SECS ? [ what + _('（已等 %s）').format(fmtDur(wait)), AMBER ] : [ what + '……', AMBER ];
 	case 'needs_login': return [ _('等待登录'), AMBER ];
 	case 'key_rejected': return [ _('auth key 被拒绝'), RED ];
 	case 'expired': return [ _('节点密钥已过期'), RED ];
+	case 'disconnected': return [ _('控制服务器连不上'), AMBER ];
 	case 'running': return [ _('已连接'), GREEN ];
 	}
 	return [ d.state, AMBER ];
@@ -126,6 +172,15 @@ return view.extend({
 		}).then(function() { return self.refresh(); });
 	},
 
+	restore: function() {
+		var self = this;
+		return run('/usr/libexec/tsrsd-login', [ 'restore' ]).then(function() {
+			notify(_('已恢复旧节点，正在连接……'));
+		}).catch(function(e) {
+			notify(_('恢复失败：') + e.message, 'error');
+		}).then(function() { return self.refresh(); });
+	},
+
 	loginWithKey: function(args, input) {
 		var key = (input.value || '').trim();
 		if (key.indexOf('tskey-') !== 0) {
@@ -148,7 +203,8 @@ return view.extend({
 			E('ul', {}, [
 				E('li', {}, [ _('新节点会分到新的 tailnet 地址，发布的子网要在控制台重新批准。') ]),
 				E('li', {}, [ _('旧节点会留在控制台，确认新节点正常后请手动删除。') ]),
-				E('li', {}, [ _('如果你正经由本节点远程访问这台路由器，新节点登录前连接会中断。') ])
+				E('li', {}, [ _('如果你正经由本节点远程访问这台路由器，新节点登录前连接会中断。') ]),
+				E('li', {}, [ _('如果 key 输错或没完成登录，可以在概览页点“恢复旧节点”回到原来的节点。') ])
 			]),
 			E('p', {}, [ E('label', {}, [ byBrowser, ' ', _('用浏览器登录（之后在概览页打开登录链接）') ]) ]),
 			E('p', {}, [ E('label', {}, [ byKey, ' ', _('用 auth key 登录（只用这一次，不保存）') ]) ]),
@@ -179,16 +235,24 @@ return view.extend({
 		if (err)
 			rows.push(row(st.d ? _('错误') : _('上次运行出错'), E('span', { 'style': 'color:' + RED }, [ err ])));
 
-		if (d && d.state === 'expired')
+		if (stale(st))
+			rows.push(row(_('提示'), _('tsrsd 进程还在，但已经一段时间没有更新状态，可能卡住了。可以点“重启”，并在“日志”页看看最后的输出。')));
+		else if (d && d.state === 'expired')
 			rows.push(row(_('提示'), _('对端会断开本节点。可以在 Tailscale 控制台给这台设备续期（或关闭密钥过期），续期后这里会自动恢复；也可以点“换账号 / 重新登录”注册成新节点。')));
+		else if (d && d.state === 'disconnected')
+			rows.push(row(_('提示'), _('已经建立的连接一般还能用，但新对端、路由变化和续期都收不到。请检查路由器能否上网、控制服务器能否访问；恢复后这里会自动变回“已连接”。')));
+		else if (d && d.state === 'connecting' && d.started && st.now - d.started > SLOW_CONNECT_SECS)
+			rows.push(row(_('提示'), _('请检查路由器能否上网，以及“设置 → 高级”里的控制服务器地址。连上之前 tsrsd 会一直重试。')));
 
 		if (d && d.hostname)
-			rows.push(row(_('节点名'), d.hostname + (d.tailnet ? '  (' + d.tailnet + ')' : '')));
+			rows.push(row(_('节点名'), nodeName(d)));
+		else if (!d && st.registered && st.nodeInfo && st.nodeInfo.hostname)
+			rows.push(row(_('节点名'), nodeName(st.nodeInfo) + '  ' + _('（上次登录）')));
 
 		if (d && (d.ipv4 || d.ipv6))
 			rows.push(row(_('Tailnet 地址'), [ d.ipv4 || '', d.ipv4 && d.ipv6 ? E('br') : '', d.ipv6 || '' ]));
 
-		if (d && (d.state === 'running' || d.state === 'expired')) {
+		if (loggedIn(d)) {
 			var exp;
 			if (d.key_expiry == null)
 				exp = _('不过期');
@@ -207,6 +271,9 @@ return view.extend({
 
 		if (d && d.control_url)
 			rows.push(row(_('控制服务器'), d.control_url));
+
+		if (d && d.state === 'disconnected')
+			rows.push(row(_('上次联系控制服务器'), d.control_seen ? fmtDate(d.control_seen) + '  (' + fmtAgo(st.now - d.control_seen) + ')' : _('未知')));
 
 		var buttons = [];
 		if (st.running)
@@ -230,6 +297,21 @@ return view.extend({
 			return E([]);
 
 		var d = st.d, parts = [];
+
+		if (st.backup) {
+			var old = nodeName(st.backupInfo);
+			parts.push(E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, [ _('恢复旧节点') ]),
+				E('div', { 'class': 'cbi-value-field' }, [
+					E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': ui.createHandlerFn(this, 'restore') }, [ _('恢复旧节点') ]),
+					E('div', { 'class': 'cbi-value-description' }, [
+						(old ? _('回到上次“换账号”前的节点 %s').format(old) : _('回到上次“换账号”前的节点')) +
+						_('（%s 备份）。').format(fmtStamp(st.backup)) +
+						_('只要它没在控制台被删除，就会用原来的名字和地址重新连上。')
+					])
+				])
+			]));
+		}
 
 		if (d && d.state === 'needs_login' && d.login_url) {
 			parts.push(E('div', { 'class': 'cbi-value' }, [
@@ -275,7 +357,7 @@ return view.extend({
 
 	renderSubnets: function(st) {
 		var d = st.d;
-		if (!d || (d.state !== 'running' && d.state !== 'expired'))
+		if (!loggedIn(d))
 			return E([]);
 
 		var adv = d.advertised || [], approved = d.approved || [], peers = d.peer_routes || [];
@@ -303,7 +385,7 @@ return view.extend({
 		dom.content(this.stateNode, this.renderState(st));
 		// Re-render the login card only when it changes: re-inserting the key box on every poll
 		// would take the focus away while typing.
-		var sig = JSON.stringify([ needsLogin(st), st.d && st.d.state, st.d && st.d.login_url ]);
+		var sig = JSON.stringify([ needsLogin(st), st.d && st.d.state, st.d && st.d.login_url, st.backup, st.backup_node ]);
 		if (sig !== this.loginSig) {
 			this.loginSig = sig;
 			dom.content(this.loginNode, this.renderLogin(st));

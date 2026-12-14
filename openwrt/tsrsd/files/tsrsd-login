@@ -4,8 +4,9 @@
 #                                   (or: logread -e tsrsd | grep 'not authorized')
 #   tsrsd-login [--new] key KEY     log in with a one-off auth key (tskey-auth-...); the key goes
 #                                   to /var/run/tsrsd/authkey and tsrsd deletes it once used
-# --new: register as a new node: set the current node identity (state file) aside first. The
-#        old node stays in the admin console until deleted there.
+#   tsrsd-login restore             go back to the node identity that the last --new set aside
+# --new: register as a new node: set the current node identity (state file) aside first, so
+#        "restore" can bring it back. The old node stays in the admin console until deleted there.
 # Also turns tsrsd on (tsrsd.main.enabled=1).
 KEY_FILE=/var/run/tsrsd/authkey
 
@@ -13,31 +14,69 @@ new=0
 [ "$1" = --new ] && { new=1; shift; }
 mode=$1 key=$2
 case "$mode" in
-	browser) ;;
+	browser|restore) ;;
 	key)
 		case "$key" in
 			tskey-*) ;;
 			*) echo "not an auth key (expected tskey-...)" >&2; exit 2 ;;
 		esac ;;
-	*) sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+	*) sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac
 
 STATE=$(uci -q get tsrsd.main.state_file); [ -n "$STATE" ] || STATE=/etc/tsrsd/state.json
+# tsrsd keeps "<state>.registered" next to it: "pending" until the login completes.
+MARK=$STATE.registered
 
-/etc/init.d/tsrsd stop
-if [ "$new" = 1 ] && [ -f "$STATE" ]; then
+# Newest identity set aside by --new (state.json.bak-YYYYmmddHHMMSS).
+newest_backup() {
+	ls -1 "$STATE".bak-* 2>/dev/null | grep -v '\.registered$' | sort | tail -n 1
+}
+
+# Set the current identity aside (with its marker), or drop it if it never logged in: an
+# identity without a login is worth nothing, and keeping it would hide the real previous node
+# from "restore".
+set_aside() {
+	[ -f "$STATE" ] || { rm -f "$MARK"; return 0; }
+	if [ "$(cat "$MARK" 2>/dev/null)" = pending ]; then
+		rm -f "$STATE" "$MARK"
+		echo "dropped the current node identity (it never finished logging in)"
+		return 0
+	fi
 	BAK="$STATE.bak-$(date +%Y%m%d%H%M%S)"
-	mv "$STATE" "$BAK" && echo "previous node identity moved to $BAK"
+	mv "$STATE" "$BAK" || return 1
+	if [ -f "$MARK" ]; then mv "$MARK" "$BAK.registered"; fi
+	echo "current node identity moved to $BAK"
+}
+
+if [ "$mode" = restore ]; then
+	OLD=$(newest_backup)
+	[ -n "$OLD" ] || { echo "no previous node identity to restore" >&2; exit 1; }
 fi
+
+# Quietly: stopping a service that isn't running makes procd print "Not found".
+/etc/init.d/tsrsd stop >/dev/null 2>&1
 
 mkdir -p "${KEY_FILE%/*}" && chmod 700 "${KEY_FILE%/*}"
-if [ "$mode" = key ]; then
-	( umask 077; printf '%s\n' "$key" > "$KEY_FILE" )
-	echo "logging in with the auth key"
-else
-	rm -f "$KEY_FILE"
-	echo "logging in with a login link (approve it in the browser)"
-fi
+case "$mode" in
+	restore)
+		set_aside || exit 1
+		mv "$OLD" "$STATE" || exit 1
+		# A backup made by an older tsrsd has no marker: LuCI then goes by the state file.
+		if [ -f "$OLD.registered" ]; then mv "$OLD.registered" "$MARK"; else rm -f "$MARK"; fi
+		rm -f "$KEY_FILE"
+		echo "restored the node identity from $OLD"
+		;;
+	key)
+		[ "$new" = 1 ] && { set_aside || exit 1; }
+		( umask 077; printf '%s\n' "$key" > "$KEY_FILE" )
+		echo "logging in with the auth key"
+		;;
+	browser)
+		[ "$new" = 1 ] && { set_aside || exit 1; }
+		rm -f "$KEY_FILE"
+		echo "logging in with a login link (approve it in the browser)"
+		;;
+esac
 
 if [ "$(uci -q get tsrsd.main.enabled)" != 1 ]; then
 	uci set tsrsd.main.enabled=1

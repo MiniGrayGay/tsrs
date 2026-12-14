@@ -1,0 +1,102 @@
+From 2e872074d59b882fa3bb4617b38b0adcb5c9b0d8 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Mon, 14 Dec 2026 06:07:19 +0000
+Subject: [PATCH] runtime: expose how long ago control last sent a map
+ response
+
+A control server that stops answering (network cut, server down) often leaves the long-poll
+connection looking open: nothing errors, the map stream just goes quiet. Control sends
+keep-alives about once a minute, so the time since the last map response is a reliable sign of
+whether control is reachable. Record it in the control runner and expose it as
+Device::control_last_seen().
+---
+ crates/ts_runtime/src/control_runner.rs | 16 +++++++++++++++-
+ crates/ts_runtime/src/lib.rs            |  1 +
+ src/lib.rs                              | 11 +++++++++++
+ 3 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
+index 6e88e7f..5ec7541 100644
+--- a/crates/ts_runtime/src/control_runner.rs
++++ b/crates/ts_runtime/src/control_runner.rs
+@@ -33,6 +33,9 @@ pub struct ControlRunner {
+ 
+     self_node: Option<Node>,
+     pending_node_requests: Vec<PendingNodeRequest>,
++
++    /// When the last map response (keep-alives included) arrived on this connection.
++    last_update: Option<std::time::Instant>,
+ }
+ 
+ /// The response to [`AuthUrl`]: what the state of control server auth is.
+@@ -216,6 +219,7 @@ impl kameo::Actor for ControlRunner {
+             endpoints: Default::default(),
+             self_node: None,
+             pending_node_requests: Default::default(),
++            last_update: None,
+         })
+     }
+ }
+@@ -303,6 +307,13 @@ impl ControlRunner {
+             RegState::AuthKeyRejected => ctx.reply(AuthResponse::KeyRejected),
+         }
+     }
++
++    /// How long ago control last sent a map response (it sends keep-alives about once a
++    /// minute); `None` if none arrived yet on this connection.
++    #[message]
++    pub fn last_map_update(&mut self) -> Option<core::time::Duration> {
++        self.last_update.map(|t| t.elapsed())
++    }
+ }
+ 
+ impl ControlRunner {
+@@ -462,7 +473,10 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+                 return;
+             }
+ 
+-            StreamMessage::Next(msg) => msg,
++            StreamMessage::Next(msg) => {
++                self.last_update = Some(std::time::Instant::now());
++                msg
++            }
+ 
+             StreamMessage::Finished(_) => {
+                 tracing::error!("state update stream terminated");
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index 061e547..29a6007 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -271,6 +271,7 @@ forward!(
+     control_runner::Ipv6,
+     control_runner::SelfNode,
+     control_runner::AuthUrl,
++    control_runner::LastMapUpdate,
+ );
+ forward!(
+     PeerTracker,
+diff --git a/src/lib.rs b/src/lib.rs
+index a967e03..a14c4d2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -241,6 +241,17 @@ impl Device {
+             .try_into()
+     }
+ 
++    /// How long ago the control server last sent anything on the map stream (it sends
++    /// keep-alives about once a minute); `None` if nothing arrived since (re)connecting. A
++    /// growing value means control is unreachable even though the connection looks open.
++    pub async fn control_last_seen(&self) -> Result<Option<Duration>, Error> {
++        self.runtime
++            .ask(ts_runtime::LastMapUpdate)
++            .await
++            .map_err(ts_runtime::Error::from)
++            .map_err(Into::into)
++    }
++
+     /// Get this [`Device`]'s IPv4 tailnet address.
+     pub async fn ipv4_addr(&self) -> Result<Ipv4Addr, Error> {
+         self.runtime
+-- 
+2.43.0
+

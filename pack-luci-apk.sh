@@ -62,7 +62,7 @@ docker run --rm -v "$T:/w" -v "$OUT:/out" alpine:edge sh -ec "
     --info 'name:luci-app-tsrsd' --info 'version:$VERSION' --info 'arch:noarch' \
     --info 'description:LuCI support for tsrsd (Tailscale-compatible subnet router)' \
     --info 'license:BSD-3-Clause' --info 'origin:luci-app-tsrsd' --info 'maintainer:local' \
-    --info 'depends:libc tsrsd>=0.1.0-r6 luci-base' \
+    --info 'depends:libc tsrsd>=0.1.0-r8 luci-base' \
     --script post-install:/w/adir/post-install --script post-upgrade:/w/adir/post-upgrade \
     --script pre-deinstall:/w/adir/pre-deinstall \
     --files /w/idir --output /out/$out

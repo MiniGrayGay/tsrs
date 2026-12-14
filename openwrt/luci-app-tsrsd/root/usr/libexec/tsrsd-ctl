@@ -9,7 +9,8 @@ set_enabled() {
 }
 case "$1" in
 	start) set_enabled 1; /etc/init.d/tsrsd start ;;
-	stop) set_enabled 0; /etc/init.d/tsrsd stop ;;
+	# Quietly: stopping a service that isn't running makes procd print "Not found".
+	stop) set_enabled 0; /etc/init.d/tsrsd stop >/dev/null 2>&1; true ;;
 	restart) set_enabled 1; /etc/init.d/tsrsd restart ;;
 	*) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
 esac

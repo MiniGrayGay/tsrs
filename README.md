@@ -2,7 +2,7 @@
 
 把官方 [tailscale-rs](https://github.com/tailscale/tailscale-rs)（Rust 版的 tsnet，上游不支持子网路由和内核 TUN）改造成一个使用内核 TUN 的三层子网路由守护进程，用来在 31.1 这类内存小的路由器上替换 Go 版 tailscaled。
 
-- 基线：tailscale-rs `ba4cd06`（2026-12-03）加 `patches/000*.patch`，kameo 0.21.1 打上 `patches/kameo-0.21.1-forward-fix.diff`。
+- 基线：tailscale-rs `ba4cd06`（2026-12-03）加 `patches/0*.patch`，kameo 0.21.1 打上 `patches/kameo-0.21.1-forward-fix.diff`。
 - 状态：**原型**。实验环境和开发板上的三层测试全部通过（见下文）。还没上过真实的 31.1。
 
 ## 目录
@@ -42,8 +42,10 @@ logread -e tsrsd
 ```
 
 - 登录不再写在 UCI 里：`tsrsd-login` 把 key 写到 `/var/run/tsrsd/authkey`，tsrsd 用完（登录成功或被拒绝）就删掉。旧配置里的 `auth_key` / `login_mode` 会在下次开机或启动服务时（没启用也会）自动迁移并从配置中删除。
-- `tsrsd-login --new browser|key KEY`：把当前节点身份改名备份，注册成新节点（换账号）。
-- tsrsd 把状态写在 `/var/run/tsrsd/status.json`（`--status-file`），LuCI 从这里读；key 被拒绝时 tsrsd 不再退出重启，而是停在 `key_rejected` 状态，原因一直显示在概览页。
+- `tsrsd-login --new browser|key KEY`：把当前节点身份改名备份（`state.json.bak-时间`），注册成新节点（换账号）。当前身份如果从没登录成功过，直接丢掉不备份。
+- `tsrsd-login restore`：回到最近一次 `--new` 备份的旧节点（key 输错、浏览器没登录完时用）。当前身份已登录的话会先备份，等于互换。
+- tsrsd 在状态文件旁边维护 `state.json.registered`：没登录完是 `pending`，登录后是节点名、tailnet 和地址（0.1.0-r8 起）。LuCI 靠它判断停止时要不要显示登录卡片；没有这个文件（旧版留下的）就按状态文件是否为空判断。
+- tsrsd 把状态写在 `/var/run/tsrsd/status.json`（`--status-file`），LuCI 从这里读；key 被拒绝时 tsrsd 不再退出重启，而是停在 `key_rejected` 状态，原因一直显示在概览页。状态文件每 30 秒至少重写一次（`updated`），LuCI 超过 90 秒没看到更新就提示 tsrsd 可能卡住。登录后控制服务器 150 秒没有任何回应（正常约每分钟一次保活），状态变成 `disconnected`，恢复后自动回到 `running`。
 
 - 安装时 uci-defaults 会新建 fw4 区域 `tailscale`（设备 `tsrs0`，input/forward 均 ACCEPT，打开 mtu_fix），以及 lan↔tailscale 的转发。tsrsd 自己不改防火墙。
 - 默认 TUN 设备名是 `tsrs0`，可以和现有的 Go tailscaled（`tailscale0`）同时存在，方便平滑迁移。

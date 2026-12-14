@@ -16,8 +16,23 @@ json_add_boolean running "$([ -n "$PID" ] && echo 1 || echo 0)"
 json_add_string pid "$PID"
 json_add_string tun "$TUN"
 json_add_string now "$(date +%s)"
-# A node identity exists (registered at least once, or a login in progress).
-json_add_boolean registered "$([ -s "$STATE" ] && echo 1 || echo 0)"
+# Whether the node identity is logged in: tsrsd keeps "<state>.registered" next to the state
+# file ("pending" until the login completes, then JSON with the node's name). Without it (written
+# by an older tsrsd) go by the state file.
+MARK=$STATE.registered
+if [ -f "$MARK" ]; then
+	NODE=$(cat "$MARK" 2>/dev/null)
+	[ "$NODE" = pending ] && NODE=
+	json_add_boolean registered "$([ -n "$NODE" ] && echo 1 || echo 0)"
+else
+	NODE=
+	json_add_boolean registered "$([ -s "$STATE" ] && echo 1 || echo 0)"
+fi
+json_add_string node "$NODE"
+# The identity the last "tsrsd-login --new" set aside, which "tsrsd-login restore" brings back.
+BAK=$(ls -1 "$STATE".bak-* 2>/dev/null | grep -v '\.registered$' | sort | tail -n 1)
+json_add_string backup "${BAK##*.bak-}"
+json_add_string backup_node "$( [ -n "$BAK" ] && cat "$BAK.registered" 2>/dev/null | grep -v '^pending$')"
 json_add_boolean key_pending "$([ -s "$KEY_FILE" ] && echo 1 || echo 0)"
 json_add_boolean tailscaled_running "$(pidof tailscaled >/dev/null && echo 1 || echo 0)"
 json_add_string daemon "$(cat "$STATUS_FILE" 2>/dev/null)"
