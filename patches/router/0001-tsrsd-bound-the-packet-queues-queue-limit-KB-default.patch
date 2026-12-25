@@ -1,0 +1,640 @@
+From 6de8f64b20dbae81686938824362513879ffb773 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Fri, 25 Dec 2026 15:30:55 +0800
+Subject: [PATCH] tsrsd: bound the packet queues (--queue-limit KB, default
+ 1024)
+
+The data plane's queues were unbounded, so memory grew under load, and without limit while a DERP
+connection was being re-established. Each queue now has a byte limit: the TUN, UDP and DERP readers
+wait for room (the excess stays in the kernel's bounded buffers), while the data plane never waits
+and drops batches for a transport that is that far behind. Directly sent disco packets are exempt.
+UDP receive batches are capped at 64 packets.
+
+Claude-Session: https://claude.ai/code/session_01V955cpG4BcCgSVwjXonkyL
+---
+ crates/net/ts_dataplane/src/async_tokio.rs |  24 +-
+ crates/net/ts_dataplane/src/lib.rs         |   1 +
+ crates/net/ts_dataplane/src/queue.rs       | 297 +++++++++++++++++++++
+ crates/ts_runtime/src/dataplane.rs         |   4 +-
+ crates/ts_runtime/src/direct.rs            |  23 +-
+ crates/ts_runtime/src/lib.rs               |  14 +
+ crates/ts_runtime/src/multiderp/uniderp.rs |   2 +
+ crates/tsrsd/src/main.rs                   |   7 +
+ src/lib.rs                                 |  12 +
+ 9 files changed, 361 insertions(+), 23 deletions(-)
+ create mode 100644 crates/net/ts_dataplane/src/queue.rs
+
+diff --git a/crates/net/ts_dataplane/src/async_tokio.rs b/crates/net/ts_dataplane/src/async_tokio.rs
+index 3a31fe4..9754324 100644
+--- a/crates/net/ts_dataplane/src/async_tokio.rs
++++ b/crates/net/ts_dataplane/src/async_tokio.rs
+@@ -7,12 +7,12 @@ use std::{
+     sync::{Arc, atomic::AtomicU32},
+ };
+ 
+-use tokio::sync::{Mutex, mpsc, watch};
++use tokio::sync::{Mutex, watch};
+ use ts_packet::PacketMut;
+ use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
+ use ts_tunnel::NodeKeyPair;
+ 
+-use crate::{InboundResult, OutboundResult, underlay_router};
++use crate::{InboundResult, OutboundResult, queue, underlay_router};
+ 
+ // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
+ // having to think about the cartesian product of PacketType x QueueDirection x Network
+@@ -42,11 +42,7 @@ pub type StunBatch = (UnderlayTransportId, DynEndpoint, Vec<PacketMut>);
+ /// path discovery.
+ pub type ActivePeers = Arc<HashSet<PeerId>>;
+ 
+-/// Shorthand for a sender channel.
+-pub type Tx<T> = mpsc::UnboundedSender<T>;
+-
+-/// Shorthand for a receiver channel.
+-pub type Rx<T> = mpsc::UnboundedReceiver<T>;
++pub use queue::{Rx, Tx};
+ 
+ /// Transforms packets to make tailscale happen.
+ pub struct DataPlane {
+@@ -107,11 +103,11 @@ impl DataPlane {
+         Rx<StunBatch>,
+         watch::Receiver<ActivePeers>,
+     ) {
+-        let (overlay_up, overlay_down) = mpsc::unbounded_channel();
+-        let (underlay_down, underlay_up) = mpsc::unbounded_channel();
++        let (overlay_up, overlay_down) = queue::channel();
++        let (underlay_down, underlay_up) = queue::channel();
+ 
+-        let (disco_tx, disco_rx) = mpsc::unbounded_channel();
+-        let (stun_tx, stun_rx) = mpsc::unbounded_channel();
++        let (disco_tx, disco_rx) = queue::channel();
++        let (stun_tx, stun_rx) = queue::channel();
+         let (peer_tx, peer_rx) = watch::channel(Default::default());
+ 
+         let sync = crate::DataPlane::new(my_key);
+@@ -155,7 +151,7 @@ impl DataPlane {
+             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+             .into();
+ 
+-        let (tx, rx) = mpsc::unbounded_channel();
++        let (tx, rx) = queue::channel();
+ 
+         {
+             let mut rest = self.core_state.lock().await;
+@@ -179,7 +175,7 @@ impl DataPlane {
+             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+             .into();
+ 
+-        let (tx, rx) = mpsc::unbounded_channel();
++        let (tx, rx) = queue::channel();
+ 
+         {
+             let mut rest = self.core_state.lock().await;
+@@ -206,7 +202,7 @@ impl DataPlane {
+             return false;
+         };
+ 
+-        transport.send((ep, buf)).is_ok()
++        transport.send_control((ep, buf)).is_ok()
+     }
+ 
+     /// Run the data plane forever, moving packets from the input queues to output queues.
+diff --git a/crates/net/ts_dataplane/src/lib.rs b/crates/net/ts_dataplane/src/lib.rs
+index c1b5dc2..4ecf02b 100644
+--- a/crates/net/ts_dataplane/src/lib.rs
++++ b/crates/net/ts_dataplane/src/lib.rs
+@@ -17,6 +17,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair};
+ 
+ pub mod async_tokio;
+ pub mod overlay_router;
++pub mod queue;
+ mod packet_ident;
+ pub mod underlay_router;
+ 
+diff --git a/crates/net/ts_dataplane/src/queue.rs b/crates/net/ts_dataplane/src/queue.rs
+new file mode 100644
+index 0000000..ac6d471
+--- /dev/null
++++ b/crates/net/ts_dataplane/src/queue.rs
+@@ -0,0 +1,297 @@
++//! Packet queues with an optional byte limit.
++//!
++//! The data plane's queues are unbounded tokio channels, so a fast producer (or a transport that is
++//! stalled, e.g. a DERP connection being re-established) can grow them without limit. These wrappers
++//! count the bytes queued and enforce the process-wide limit set by [`set_limit`], per queue:
++//!
++//! - packet sources wait for [`Tx::ready`] before reading more, leaving the excess in the kernel;
++//! - [`Tx::send`] never waits. While a queue is at its limit it drops the batch, like a full
++//!   interface queue, so the data plane itself can't be blocked by a slow transport.
++//!
++//! A batch is accepted whenever the queue is below the limit, so a queue holds at most the limit
++//! plus one batch.
++
++use core::{
++    pin::pin,
++    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
++    task::{Context, Poll},
++};
++use std::sync::Arc;
++
++use tokio::sync::{
++    Notify,
++    mpsc::{self, error::TryRecvError},
++};
++use ts_packet::PacketMut;
++
++/// Approximate allocator and bookkeeping cost of a packet besides its contents.
++const PACKET_OVERHEAD: usize = 128;
++
++static LIMIT: AtomicUsize = AtomicUsize::new(0);
++static DROPPED: AtomicU64 = AtomicU64::new(0);
++
++/// Set the limit in bytes for each packet queue. 0 (the default) means unlimited.
++pub fn set_limit(bytes: usize) {
++    LIMIT.store(bytes, Ordering::Relaxed);
++}
++
++/// The number of packets dropped so far because a queue was at its limit.
++pub fn dropped() -> u64 {
++    DROPPED.load(Ordering::Relaxed)
++}
++
++/// An item carrying a batch of packets.
++pub trait Batch {
++    /// The packets in this batch.
++    fn packets(&self) -> &[PacketMut];
++
++    /// Approximate memory used by the batch.
++    fn cost(&self) -> usize {
++        self.packets()
++            .iter()
++            .map(|p| p.len() + PACKET_OVERHEAD)
++            .sum()
++    }
++}
++
++impl Batch for Vec<PacketMut> {
++    fn packets(&self) -> &[PacketMut] {
++        self
++    }
++}
++
++impl<A> Batch for (A, Vec<PacketMut>) {
++    fn packets(&self) -> &[PacketMut] {
++        &self.1
++    }
++}
++
++impl<A, B> Batch for (A, B, Vec<PacketMut>) {
++    fn packets(&self) -> &[PacketMut] {
++        &self.2
++    }
++}
++
++#[derive(Default)]
++struct Shared {
++    queued: AtomicUsize,
++    room: Notify,
++}
++
++fn full(queued: usize, limit: usize) -> bool {
++    limit != 0 && queued >= limit
++}
++
++/// Sender half of a packet queue.
++pub struct Tx<T> {
++    tx: mpsc::UnboundedSender<T>,
++    shared: Arc<Shared>,
++}
++
++/// Receiver half of a packet queue.
++pub struct Rx<T> {
++    rx: mpsc::UnboundedReceiver<T>,
++    shared: Arc<Shared>,
++}
++
++/// The receiver is gone.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Closed;
++
++/// Create a packet queue.
++pub fn channel<T: Batch>() -> (Tx<T>, Rx<T>) {
++    let (tx, rx) = mpsc::unbounded_channel();
++    let shared = Arc::new(Shared::default());
++    (
++        Tx {
++            tx,
++            shared: shared.clone(),
++        },
++        Rx { rx, shared },
++    )
++}
++
++impl<T> Clone for Tx<T> {
++    fn clone(&self) -> Self {
++        Self {
++            tx: self.tx.clone(),
++            shared: self.shared.clone(),
++        }
++    }
++}
++
++impl<T: Batch> Tx<T> {
++    /// Queue a batch, or drop it if the queue is at its limit. Fails only if the receiver is gone.
++    pub fn send(&self, item: T) -> Result<(), Closed> {
++        if self.tx.is_closed() {
++            return Err(Closed);
++        }
++        if full(
++            self.shared.queued.load(Ordering::Acquire),
++            LIMIT.load(Ordering::Relaxed),
++        ) {
++            DROPPED.fetch_add(item.packets().len() as u64, Ordering::Relaxed);
++            return Ok(());
++        }
++        self.send_control(item)
++    }
++
++    /// Queue a batch regardless of the limit, for rare control packets (e.g. disco) that must not
++    /// be lost just because the link is busy.
++    pub fn send_control(&self, item: T) -> Result<(), Closed> {
++        let cost = item.cost();
++        // Count first: the receiver may take the item before `send` returns.
++        self.shared.queued.fetch_add(cost, Ordering::AcqRel);
++        self.tx.send(item).map_err(|_| {
++            self.shared.queued.fetch_sub(cost, Ordering::AcqRel);
++            Closed
++        })
++    }
++
++    /// Wait until the queue is below its limit (or its receiver is gone). Cancel-safe.
++    pub async fn ready(&self) {
++        loop {
++            let mut room = pin!(self.shared.room.notified());
++            // Register before checking, so that room made in between isn't missed.
++            room.as_mut().enable();
++            if self.tx.is_closed()
++                || !full(
++                    self.shared.queued.load(Ordering::Acquire),
++                    LIMIT.load(Ordering::Relaxed),
++                )
++            {
++                return;
++            }
++            room.await;
++        }
++    }
++}
++
++impl<T: Batch> Rx<T> {
++    /// Receive the next batch; `None` once all senders are gone. Cancel-safe.
++    pub async fn recv(&mut self) -> Option<T> {
++        core::future::poll_fn(|cx| self.poll_recv(cx)).await
++    }
++
++    /// Poll for the next batch.
++    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
++        self.rx.poll_recv(cx).map(|x| x.map(|x| self.taken(x)))
++    }
++
++    /// Receive a batch if one is queued.
++    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
++        self.rx.try_recv().map(|x| self.taken(x))
++    }
++
++    fn taken(&self, item: T) -> T {
++        let cost = item.cost();
++        let before = self.shared.queued.fetch_sub(cost, Ordering::AcqRel);
++        let limit = LIMIT.load(Ordering::Relaxed);
++        if full(before, limit) && !full(before - cost, limit) {
++            self.shared.room.notify_waiters();
++        }
++        item
++    }
++}
++
++impl<T> Drop for Rx<T> {
++    fn drop(&mut self) {
++        // Close first, so that woken senders see it.
++        self.rx.close();
++        self.shared.room.notify_waiters();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use core::time::Duration;
++
++    use super::*;
++
++    const PKT: usize = 1000;
++    const LIM: usize = 10 * (PKT + PACKET_OVERHEAD);
++
++    fn batch(n: usize) -> Vec<PacketMut> {
++        (0..n).map(|_| PacketMut::from(&[0u8; PKT][..])).collect()
++    }
++
++    // One test, since the limit is process-wide.
++    #[tokio::test]
++    async fn limit() {
++        // Unlimited by default.
++        let (tx, mut rx) = channel();
++        for _ in 0..1000 {
++            tx.send(batch(1)).unwrap();
++        }
++        tokio::time::timeout(Duration::from_secs(1), tx.ready())
++            .await
++            .unwrap();
++        while rx.try_recv().is_ok() {}
++        assert_eq!(tx.shared.queued.load(Ordering::Relaxed), 0);
++
++        set_limit(LIM);
++
++        // Excess is dropped and counted; memory stays bounded.
++        let before = dropped();
++        for _ in 0..1000 {
++            tx.send(batch(1)).unwrap();
++        }
++        assert_eq!(tx.shared.queued.load(Ordering::Relaxed), LIM);
++        assert_eq!(dropped() - before, 990);
++
++        // Control packets still get through.
++        tx.send_control(batch(1)).unwrap();
++        assert_eq!(dropped() - before, 990);
++
++        // `ready` waits for room and is woken by the receiver.
++        let tx2 = tx.clone();
++        let mut waiter = tokio::spawn(async move { tx2.ready().await });
++        assert!(
++            tokio::time::timeout(Duration::from_millis(50), &mut waiter)
++                .await
++                .is_err()
++        );
++        rx.recv().await.unwrap();
++        assert!(!waiter.is_finished());
++        rx.recv().await.unwrap();
++        tokio::time::timeout(Duration::from_secs(1), waiter)
++            .await
++            .unwrap()
++            .unwrap();
++
++        // A paced producer loses nothing and never exceeds the limit by more than one batch.
++        while rx.try_recv().is_ok() {}
++        let before = dropped();
++        let producer = tokio::spawn(async move {
++            for _ in 0..500 {
++                tx.ready().await;
++                assert!(tx.shared.queued.load(Ordering::Relaxed) < LIM);
++                tx.send(batch(4)).unwrap();
++                tokio::task::yield_now().await;
++            }
++            tx
++        });
++        let mut got = 0;
++        while got < 2000 {
++            got += rx.recv().await.unwrap().len();
++        }
++        let tx = producer.await.unwrap();
++        assert_eq!(dropped(), before);
++
++        // Waiters are released, and sends fail, once the receiver is gone.
++        for _ in 0..20 {
++            tx.send(batch(1)).unwrap();
++        }
++        let tx2 = tx.clone();
++        let waiter = tokio::spawn(async move { tx2.ready().await });
++        tokio::task::yield_now().await;
++        drop(rx);
++        tokio::time::timeout(Duration::from_secs(1), waiter)
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(tx.send(batch(1)), Err(Closed));
++
++        set_limit(0);
++    }
++}
+diff --git a/crates/ts_runtime/src/dataplane.rs b/crates/ts_runtime/src/dataplane.rs
+index 1c42d30..5a8ee27 100644
+--- a/crates/ts_runtime/src/dataplane.rs
++++ b/crates/ts_runtime/src/dataplane.rs
+@@ -106,13 +106,13 @@ impl kameo::Actor for DataplaneActor {
+         let dataplane = Arc::new(dataplane);
+ 
+         slf.attach_stream(
+-            tokio_stream::wrappers::UnboundedReceiverStream::new(disco).map(DiscoInternal),
++            crate::queue_stream(disco).map(DiscoInternal),
+             (),
+             (),
+         );
+ 
+         slf.attach_stream(
+-            tokio_stream::wrappers::UnboundedReceiverStream::new(stun).map(StunInternal),
++            crate::queue_stream(stun).map(StunInternal),
+             (),
+             (),
+         );
+diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
+index 48a033e..7f6fd54 100644
+--- a/crates/ts_runtime/src/direct.rs
++++ b/crates/ts_runtime/src/direct.rs
+@@ -37,7 +37,6 @@ use kameo::{
+     message::{Context, Message, StreamMessage},
+ };
+ use tokio::net::UdpSocket;
+-use tokio_stream::wrappers::UnboundedReceiverStream;
+ use ts_bart::RoutingTable;
+ use ts_control::{Endpoint, EndpointType};
+ use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
+@@ -122,7 +121,7 @@ impl kameo::Actor for DirectActor {
+         let port4 = sock4.local_addr().unwrap().port();
+         tracing::info!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+ 
+-        slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
++        slf.attach_stream(udp_rx(sock4.clone(), tx.clone()).boxed(), (), ());
+ 
+         // Same port as IPv4 when possible, so one firewall rule covers both.
+         let sock6 = bind_direct(Ipv6Addr::UNSPECIFIED.into(), port4)
+@@ -130,12 +129,12 @@ impl kameo::Actor for DirectActor {
+             .map(Arc::new);
+         if let Some(sock6) = sock6.as_ref() {
+             tracing::info!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+-            slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
++            slf.attach_stream(udp_rx(sock6.clone(), tx.clone()).boxed(), (), ());
+         } else {
+             tracing::debug!("could not bind ipv6 direct");
+         }
+ 
+-        slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
++        slf.attach_stream(crate::queue_stream(rx).map(UdpTx), (), ());
+ 
+         env.subscribe::<StunAddress>(&slf).await?;
+         env.subscribe::<Arc<netmon::State>>(&slf).await?;
+@@ -173,7 +172,12 @@ impl DirectActor {
+     }
+ }
+ 
+-fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
++/// Most packets read from a socket before handing them on.
++const MAX_RX_BATCH: usize = 64;
++
++/// Receive from `sock`, pausing while the data plane queue `tx` is full so that excess packets are
++/// left to the kernel's (bounded) socket buffer.
++fn udp_rx(sock: impl Borrow<UdpSocket>, tx: Tx<FromUnderlay>) -> impl Stream<Item = UdpRx> {
+     // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
+     // with a large MTU or a large fragmented packet. The receive buffer below always has this size.
+     const REQUIRED_CAPACITY: usize = u16::MAX as _;
+@@ -185,12 +189,14 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
+     // after a short backoff (doubling while errors repeat, capped at 1s). With `try_unfold` one
+     // error ended the stream for good, so direct receive died until restart and everything fell
+     // back to DERP.
+-    futures_util::stream::unfold((sock, buf, 0u32), async |(sock, mut buf, errs)| {
++    futures_util::stream::unfold((sock, tx, buf, 0u32), async |(sock, tx, mut buf, errs)| {
+         if errs > 0 {
+             let ms = 10u64 << (errs - 1).min(7);
+             tokio::time::sleep(core::time::Duration::from_millis(ms.min(1000))).await;
+         }
+ 
++        tx.ready().await;
++
+         let mut v = vec![];
+ 
+         // Batch receive: wait until any packets are available from the socket, then try
+@@ -200,6 +206,9 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
+             match sock.readable().await {
+                 Err(e) => Err(e),
+                 Ok(()) => loop {
++                    if v.len() >= MAX_RX_BATCH {
++                        break Ok(());
++                    }
+                     match sock.try_recv_from(&mut buf) {
+                         Ok((n, who)) => v.push((who, PacketMut::from(&buf[..n]))),
+                         Err(e) if e.kind() == ErrorKind::WouldBlock => break Ok(()),
+@@ -217,7 +226,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
+             _ => (Ok(v.into_iter().into_group_map()), 0),
+         };
+ 
+-        Some((item, (sock, buf, errs)))
++        Some((item, (sock, tx, buf, errs)))
+     })
+     .map(UdpRx)
+ }
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index 061e547..c723797 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -68,7 +68,21 @@ pub struct PacketSender {
+     up: Tx<FromOverlay>,
+ }
+ 
++pub use ts_dataplane::queue::set_limit as set_packet_queue_limit;
++
++/// Adapt a data plane queue to a stream.
++pub(crate) fn queue_stream<T: ts_dataplane::queue::Batch>(
++    mut rx: Rx<T>,
++) -> impl futures_util::Stream<Item = T> {
++    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
++}
++
+ impl PacketSender {
++    /// Wait until the data plane has room for more packets (see [`ts_dataplane::queue`]).
++    pub async fn ready(&self) {
++        self.up.ready().await
++    }
++
+     /// Send a batch of IP packets into the data plane.
+     ///
+     /// Reports whether the data plane is still running.
+diff --git a/crates/ts_runtime/src/multiderp/uniderp.rs b/crates/ts_runtime/src/multiderp/uniderp.rs
+index f053b06..40e7e7c 100644
+--- a/crates/ts_runtime/src/multiderp/uniderp.rs
++++ b/crates/ts_runtime/src/multiderp/uniderp.rs
+@@ -309,6 +309,8 @@ impl Runner {
+ 
+                         tracing::trace!(parent: &span, ?ep, len = pkts.len(), "packets from derp server");
+ 
++                        // Let a flood back up into the TCP connection rather than in memory.
++                        self.to_dataplane.ready().await;
+                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
+                             tracing::error!(parent: &span, "underlay receive channel closed");
+                             break;
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 07baca8..b7ec50b 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -40,6 +40,7 @@ usage: tsrsd --state FILE [options]
+   --accept-routes           install kernel routes for subnets advertised by peers
+   --route-poll SECS         how often to resync peer routes (default: 5)
+   --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
++  --queue-limit KB          memory limit for each packet queue (default: 1024, 0 = unlimited)
+   --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
+   --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
+                             like tailscaled; 0 = random). Falls back to random if taken
+@@ -67,6 +68,7 @@ struct Args {
+     fwmark: u32,
+     keepalive: bool,
+     threads: usize,
++    queue_limit: usize,
+     port: u16,
+ }
+ 
+@@ -88,6 +90,7 @@ fn parse_args() -> Result<Args, String> {
+         fwmark: 0x80000,
+         keepalive: true,
+         threads: 1,
++        queue_limit: 1024,
+         port: 41641,
+     };
+ 
+@@ -123,6 +126,7 @@ fn parse_args() -> Result<Args, String> {
+             }
+             "--no-keepalive" => a.keepalive = false,
+             "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
++            "--queue-limit" => a.queue_limit = val("--queue-limit")?.parse().map_err(|e| format!("--queue-limit: {e}"))?,
+             "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
+             "--fwmark" => {
+                 let v = val("--fwmark")?;
+@@ -243,6 +247,7 @@ fn main() {
+ 
+ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ts_util::sockmark::set_socket_mark(args.fwmark);
++    tailscale::set_packet_queue_limit(args.queue_limit.saturating_mul(1024));
+     let mut config = Config::default_with_key_file(&args.state).await?;
+     if let Some(u) = &args.control_url {
+         config.control_server_url = u.clone();
+@@ -331,6 +336,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         let mut batch = Vec::with_capacity(64);
+         loop {
+             batch.clear();
++            // Full: leave packets in the interface's transmit queue.
++            sender.ready().await;
+             if let Err(e) = tun_rx.recv_batch(&mut buf, 64, &mut batch).await {
+                 tracing::error!(error = %e, "tun read");
+                 return;
+diff --git a/src/lib.rs b/src/lib.rs
+index a967e03..f9917eb 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -437,7 +437,19 @@ impl RawPackets {
+ #[derive(Clone)]
+ pub struct RawPacketSender(ts_runtime::PacketSender);
+ 
++/// Limit each of the data plane's packet queues to `bytes` (process-wide; 0 = unlimited, the
++/// default). At the limit, packets are dropped.
++pub fn set_packet_queue_limit(bytes: usize) {
++    ts_runtime::set_packet_queue_limit(bytes)
++}
++
+ impl RawPacketSender {
++    /// Wait until there is room for more packets under [`set_packet_queue_limit`]. Packets sent
++    /// without waiting may be dropped.
++    pub async fn ready(&self) {
++        self.0.ready().await
++    }
++
+     /// Send a batch of IP packets to the tailnet. Packets without a route to a peer are dropped.
+     ///
+     /// Reports whether the device is still running.
+-- 
+2.56.1
+

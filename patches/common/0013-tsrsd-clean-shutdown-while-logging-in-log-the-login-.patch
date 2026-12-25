@@ -1,8 +1,8 @@
-From ba4b7e14e009540e4ff27f1518f160ba12039390 Mon Sep 17 00:00:00 2001
+From 9ffd6b5de311005295ae82aacf51f6748f780ebd Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Sun, 13 Dec 2026 14:19:46 +0800
-Subject: [PATCH] tsrsd: clean shutdown while logging in; log the login link
- once
+Subject: [PATCH 13/14] tsrsd: clean shutdown while logging in; log the login
+ link once
 
 SIGTERM/SIGINT were only handled once tsrsd was logged in. Stopping it while it was still
 connecting, waiting for the browser login or holding a rejected key killed it with the default
@@ -16,10 +16,10 @@ every 5 s for as long as nobody logged in. Log it once, and again only when the 
  1 file changed, 72 insertions(+), 53 deletions(-)
 
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index 554a682..773bf47 100644
+index bb50912..07baca8 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -387,52 +387,21 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -280,52 +280,21 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          },
      );
  
@@ -85,7 +85,7 @@ index 554a682..773bf47 100644
      reporter.update(|s| {
          s.state = State::Running;
          s.login_url = None;
-@@ -561,8 +530,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -444,8 +413,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          args.advertise.clone(),
      ));
  
@@ -94,7 +94,7 @@ index 554a682..773bf47 100644
      tokio::select! {
          _ = term.recv() => tracing::info!("SIGTERM"),
          _ = int.recv() => tracing::info!("SIGINT"),
-@@ -585,14 +552,66 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -468,14 +435,66 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
  
  const KEY_REJECTED: &str = "auth key rejected by the control server (invalid, expired, or a one-off key that was already used)";
  
