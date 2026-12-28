@@ -1,0 +1,326 @@
+From f192db860325c900349043071a6f19da078622b0 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Mon, 28 Dec 2026 16:47:58 +0000
+Subject: [PATCH] sockmark: PassWall2 bypass bits, FakeDNS addresses, separate
+ mark for TCP (tsrsd --tcp-fwmark)
+
+A transparent proxy on the same router (PassWall2 with localhost proxy, its default) captures
+tsrsd's own sockets: STUN then reports the proxy server's mapping, hole punching leaves from the
+proxy server, and packets of flows older than the proxy lose their mark (PSW2_RULE overwrites it
+with the conntrack mark), and with it the routing loop protection.
+
+PassWall2 leaves marks ending in 0xff alone, so --fwmark 0x800ff satisfies both sides; no change
+needed for that. On top of it:
+- --tcp-fwmark: another mark for the TCP connections to control and DERP, to send them through the
+  proxy while STUN and direct UDP never go there.
+- FakeDNS answers (198.18.0.0/15, 2001:2::/48) can only be reached through the proxy that made
+  them up: connect to them without the bypass bits, with a 10 s timeout so that a stopped proxy
+  leads to a new lookup soon. STUN skips such addresses.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/ts_runtime/src/stunner.rs     | 15 ++++-
+ crates/tsrsd/src/main.rs             | 44 ++++++++++---
+ crates/utils/ts_util/src/sockmark.rs | 98 +++++++++++++++++++++++++---
+ 3 files changed, 136 insertions(+), 21 deletions(-)
+
+diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
+index d45a108..044d7cb 100644
+--- a/crates/ts_runtime/src/stunner.rs
++++ b/crates/ts_runtime/src/stunner.rs
+@@ -261,12 +261,21 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
+ 
+         // Loop over these servers separately since we can't hold a kv store iterator over an await point.
+         for host in use_dns {
+-            let addr = ts_util::sockmark::resolve(&host.0, host.1)
++            let addrs = ts_util::sockmark::resolve(&host.0, host.1)
+                 .await
+-                .ok()
+-                .and_then(|x| x.into_iter().next());
++                .unwrap_or_default();
++
++            // A FakeDNS placeholder only means something to the proxy that made it up. STUN must
++            // go out directly to learn this node's own mapping, so such an address is no use.
++            let addr = addrs
++                .iter()
++                .find(|x| !ts_util::sockmark::is_fake_ip(x.ip()))
++                .copied();
+ 
+             let Some(addr) = addr else {
++                if let Some(fake) = addrs.first() {
++                    tracing::warn!(host = %host.0, %fake, "STUN server name resolves to a FakeDNS address, skipping it; let the proxy resolve this name normally (direct rule)");
++                }
+                 continue;
+             };
+ 
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index f959daf..e690032 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -48,7 +48,11 @@ usage: tsrsd --state FILE [options]
+   --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
+                             like tailscaled; 0 = random). Falls back to random if taken
+   --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
+-                            marked packets bypass tailnet routes (prevents routing loops)
++                            marked packets bypass tailnet routes (prevents routing loops).
++                            Next to PassWall2 use 0x800ff: it leaves marks ending in ff alone
++  --tcp-fwmark MARK         different SO_MARK for the TCP connections to control and DERP, e.g.
++                            0x80000 to send them (but not STUN/direct UDP) through PassWall2;
++                            must equal --fwmark in the bits 0xff0000 (default: like --fwmark)
+   --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
+                             policy rules make the main table win except for its default route.
+                             'main' installs routes in the main table without policy rules
+@@ -69,6 +73,7 @@ struct Args {
+     route_poll: u64,
+     table: String,
+     fwmark: u32,
++    tcp_fwmark: Option<u32>,
+     keepalive: bool,
+     dns: Vec<IpAddr>,
+     ip_cmd: String,
+@@ -93,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
+         route_poll: 5,
+         table: "52".into(),
+         fwmark: 0x80000,
++        tcp_fwmark: None,
+         keepalive: true,
+         dns: vec![],
+         ip_cmd: "ip".into(),
+@@ -141,14 +147,8 @@ fn parse_args() -> Result<Args, String> {
+             "--resolve" => a.resolve = Some(val("--resolve")?),
+             "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
+             "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
+-            "--fwmark" => {
+-                let v = val("--fwmark")?;
+-                a.fwmark = match v.strip_prefix("0x") {
+-                    Some(hex) => u32::from_str_radix(hex, 16),
+-                    None => v.parse(),
+-                }
+-                .map_err(|e| format!("--fwmark: {e}"))?;
+-            }
++            "--fwmark" => a.fwmark = parse_mark("--fwmark", &val("--fwmark")?)?,
++            "--tcp-fwmark" => a.tcp_fwmark = Some(parse_mark("--tcp-fwmark", &val("--tcp-fwmark")?)?),
+             "-h" | "--help" => return Err(String::new()),
+             other => return Err(format!("unknown argument {other}")),
+         }
+@@ -157,9 +157,30 @@ fn parse_args() -> Result<Args, String> {
+     if a.state.as_os_str().is_empty() && a.resolve.is_none() {
+         return Err("--state is required".into());
+     }
++    // Both marks must hit the same policy rules (see `rules`), or TCP loses the loop protection.
++    if let Some(tcp) = a.tcp_fwmark
++        && (tcp ^ a.fwmark) & FWMARK_MASK != 0
++    {
++        return Err(format!(
++            "--tcp-fwmark {tcp:#x} and --fwmark {:#x} differ in the bits {FWMARK_MASK:#x}",
++            a.fwmark
++        ));
++    }
+     Ok(a)
+ }
+ 
++/// The mark bits our policy rules look at (like tailscaled); the rest is free for other programs.
++const FWMARK_MASK: u32 = 0xff0000;
++
++/// A socket mark, decimal or 0x-prefixed hex.
++fn parse_mark(name: &str, v: &str) -> Result<u32, String> {
++    match v.strip_prefix("0x") {
++        Some(hex) => u32::from_str_radix(hex, 16),
++        None => v.parse(),
++    }
++    .map_err(|e| format!("{name}: {e}"))
++}
++
+ static IP_CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+ 
+ fn ip_cmd() -> Command {
+@@ -193,7 +214,7 @@ fn rules(add: bool, table: &str, fwmark: u32) -> bool {
+     }
+     let mut suppress_ok = true;
+     let op = if add { "add" } else { "del" };
+-    let mark = format!("{fwmark:#x}/0xff0000");
++    let mark = format!("{fwmark:#x}/{FWMARK_MASK:#x}");
+     for fam in ["-4", "-6"] {
+         // Remove leftovers from a previous run first so rules don't pile up.
+         if add {
+@@ -337,6 +358,9 @@ fn main() {
+ 
+ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ts_util::sockmark::set_socket_mark(args.fwmark);
++    if let Some(mark) = args.tcp_fwmark {
++        ts_util::sockmark::set_tcp_socket_mark(mark);
++    }
+     let _ = IP_CMD.set(args.ip_cmd.clone());
+     let dns = pick_dns(&args.dns);
+     if !dns.is_empty() {
+diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
+index c63a188..6f8804b 100644
+--- a/crates/utils/ts_util/src/sockmark.rs
++++ b/crates/utils/ts_util/src/sockmark.rs
+@@ -5,6 +5,12 @@
+ //! endpoint that happens to sit inside an advertised subnet get routed back into the tunnel and
+ //! loop. tailscaled solves this by marking its sockets (0x80000) and adding policy rules that
+ //! send marked packets to the main table; [`set_socket_mark`] enables the same here.
++//!
++//! The mark can also carry a "leave me alone" bit for transparent proxies running on the same
++//! router (PassWall2 skips packets whose low mark byte is `0xff`). TCP sockets (control, DERP) can
++//! get a different mark than UDP ([`set_tcp_socket_mark`]), so they can go through the proxy while
++//! STUN and direct paths never do. Names that a proxy's FakeDNS answered only work through that
++//! proxy, see [`is_fake_ip`].
+ 
+ use core::sync::atomic::{AtomicU32, Ordering};
+ use std::{
+@@ -21,10 +27,26 @@ use std::{
+ use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, UdpSocket, lookup_host};
+ 
+ static MARK: AtomicU32 = AtomicU32::new(0);
++static TCP_MARK: AtomicU32 = AtomicU32::new(0);
++
++/// The mark bits transparent proxies use to recognise traffic they must not touch: PassWall2
++/// (nftables and iptables) returns early on `mark & 0xff == 0xff`, the mark its own cores use.
++const PROXY_BYPASS_BITS: u32 = 0xff;
++
++/// How long to wait for a TCP connection to a FakeDNS address: the proxy on this router accepts at
++/// once, so if nothing answers the proxy is gone and the name has to be resolved again.
++const FAKE_IP_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+ 
+ /// Set the mark applied to every socket created through this module afterwards (0 = none).
++/// Use [`set_tcp_socket_mark`] afterwards to mark TCP sockets differently.
+ pub fn set_socket_mark(mark: u32) {
+     MARK.store(mark, Ordering::Relaxed);
++    TCP_MARK.store(mark, Ordering::Relaxed);
++}
++
++/// Mark TCP sockets (control, DERP) with this instead of [`set_socket_mark`]'s mark (0 = none).
++pub fn set_tcp_socket_mark(mark: u32) {
++    TCP_MARK.store(mark, Ordering::Relaxed);
+ }
+ 
+ /// The currently configured socket mark (0 = none).
+@@ -32,9 +54,30 @@ pub fn socket_mark() -> u32 {
+     MARK.load(Ordering::Relaxed)
+ }
+ 
++/// Whether `ip` is a FakeDNS ("fake-ip") answer: an address from the benchmarking ranges
++/// 198.18.0.0/15 (RFC 2544) or 2001:2::/48 (RFC 5180), which proxies like xray and sing-box hand
++/// out as placeholders. Only that proxy can map it back to the real name, so such an address is
++/// useless for STUN and for any connection that bypasses the proxy.
++pub fn is_fake_ip(ip: IpAddr) -> bool {
++    match ip.to_canonical() {
++        IpAddr::V4(v4) => matches!(v4.octets(), [198, 18 | 19, ..]),
++        IpAddr::V6(v6) => v6.segments()[..3] == [0x2001, 2, 0],
++    }
++}
++
++/// The mark for a TCP connection to `ip`: a FakeDNS address must reach the proxy, so it doesn't get
++/// the proxy bypass bits.
++fn tcp_mark_for(ip: IpAddr) -> u32 {
++    let mark = TCP_MARK.load(Ordering::Relaxed);
++    if is_fake_ip(ip) && mark & PROXY_BYPASS_BITS == PROXY_BYPASS_BITS {
++        mark & !PROXY_BYPASS_BITS
++    } else {
++        mark
++    }
++}
++
+ #[cfg(target_os = "linux")]
+-fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
+-    let mark = socket_mark();
++fn apply<S: std::os::fd::AsRawFd>(sock: &S, mark: u32) -> io::Result<()> {
+     if mark == 0 {
+         return Ok(());
+     }
+@@ -61,7 +104,7 @@ fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
+ }
+ 
+ #[cfg(not(target_os = "linux"))]
+-fn apply<S>(_sock: &S) -> io::Result<()> {
++fn apply<S>(_sock: &S, _mark: u32) -> io::Result<()> {
+     Ok(())
+ }
+ 
+@@ -105,8 +148,20 @@ pub async fn tcp_connect(target: impl Target) -> io::Result<TcpStream> {
+     let mut last_err = None;
+     for addr in resolve(&host, port).await? {
+         let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+-        apply(&sock)?;
+-        match sock.connect(addr).await {
++        apply(&sock, tcp_mark_for(addr.ip()))?;
++        let connected = if is_fake_ip(addr.ip()) {
++            tokio::time::timeout(FAKE_IP_CONNECT_TIMEOUT, sock.connect(addr))
++                .await
++                .unwrap_or_else(|_| {
++                    Err(io::Error::new(
++                        io::ErrorKind::TimedOut,
++                        format!("{host}: no answer from FakeDNS address {}", addr.ip()),
++                    ))
++                })
++        } else {
++            sock.connect(addr).await
++        };
++        match connected {
+             Ok(stream) => return Ok(stream),
+             Err(e) => last_err = Some(e),
+         }
+@@ -234,7 +289,7 @@ fn parse_a(r: &[u8]) -> Vec<Ipv4Addr> {
+ /// Like [`UdpSocket::bind`], but marks the socket.
+ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
+     let sock = UdpSocket::bind(addr).await?;
+-    apply(&sock)?;
++    apply(&sock, socket_mark())?;
+     Ok(sock)
+ }
+ 
+@@ -248,7 +303,7 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+         let sock = std::net::UdpSocket::bind(addr)?;
+         sock.set_nonblocking(true)?;
+         let sock = UdpSocket::from_std(sock)?;
+-        apply(&sock)?;
++        apply(&sock, socket_mark())?;
+         return Ok(sock);
+     };
+ 
+@@ -296,7 +351,7 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+     }
+ 
+     let sock = UdpSocket::from_std(sock)?;
+-    apply(&sock)?;
++    apply(&sock, socket_mark())?;
+     Ok(sock)
+ }
+ 
+@@ -329,4 +384,31 @@ mod tests {
+         assert_eq!("a.b:443".to_string().host_port(), ("a.b".into(), 443));
+         assert_eq!("[::1]:80".to_string().host_port(), ("::1".into(), 80));
+     }
++
++    #[test]
++    fn fake_ips() {
++        for ip in ["198.18.0.1", "198.19.255.254", "2001:2::1", "2001:2:0:ffff::1", "::ffff:198.18.3.4"] {
++            assert!(is_fake_ip(ip.parse().unwrap()), "{ip}");
++        }
++        for ip in ["198.17.0.1", "198.20.0.1", "100.64.0.1", "2001:2:1::1", "2001:db8::1"] {
++            assert!(!is_fake_ip(ip.parse().unwrap()), "{ip}");
++        }
++    }
++
++    // One test, as the marks are process-wide.
++    #[test]
++    fn tcp_marks() {
++        let real: IpAddr = "192.0.2.1".parse().unwrap();
++        let fake: IpAddr = "198.18.0.7".parse().unwrap();
++        // Everything bypasses the proxy, except what only the proxy can reach.
++        set_socket_mark(0x800ff);
++        assert_eq!((socket_mark(), tcp_mark_for(real), tcp_mark_for(fake)), (0x800ff, 0x800ff, 0x80000));
++        // TCP through the proxy, UDP still not.
++        set_tcp_socket_mark(0x80000);
++        assert_eq!((socket_mark(), tcp_mark_for(real), tcp_mark_for(fake)), (0x800ff, 0x80000, 0x80000));
++        // No bypass bits: nothing changes.
++        set_socket_mark(0x80012);
++        assert_eq!((tcp_mark_for(real), tcp_mark_for(fake)), (0x80012, 0x80012));
++        set_socket_mark(0);
++    }
+ }
+-- 
+2.43.0
+

@@ -12,6 +12,7 @@ return view.extend({
 		s = m.section(form.NamedSection, 'main', 'tsrsd');
 		s.tab('general', _('基本'));
 		s.tab('network', _('网络和直连'));
+		s.tab('proxy', _('与 PassWall2 共存'));
 		s.tab('advanced', _('高级'));
 
 		/* Basic */
@@ -57,6 +58,21 @@ return view.extend({
 		o = s.taboption('network', form.Value, 'table', _('路由表'),
 			_('数字（默认 52，带策略规则）或 main（不加策略规则）。'));
 		o.placeholder = '52';
+
+		/* Transparent proxy on the same router */
+		o = s.taboption('proxy', form.ListValue, 'control_via', _('控制服务器和 DERP'),
+			_('只影响登录、节点信息和中继用的 TCP 连接。STUN、打洞和直连流量无论选哪个都不走代理。') + '<br />' +
+			_('直连：不进 PassWall2。如果开了 FakeDNS 且 tailscale.com 走代理，按域名建立的连接只能拿到假地址，仍会经 PassWall2；想完全直连，把 tailscale.com（自建服务器则是它的域名）加进 PassWall2 的直连规则。') + '<br />' +
+			_('跟随 PassWall2：按它的分流规则走，直连访问控制服务器不稳定时用。需要 PassWall2 打开“路由器本机代理”，否则等于直连。'));
+		o.value('direct', _('直连'));
+		o.value('proxy', _('跟随 PassWall2'));
+		o.default = 'direct';
+		o.rmempty = false;
+
+		o = s.taboption('proxy', form.Flag, 'tailnet_dns', _('跨 tailnet 的 DNS 查询不劫持'),
+			_('局域网设备直接查对端的 DNS 服务器，或对端查你内网里的 DNS 服务器时，不被 PassWall2 的“DNS 重定向”截走。发给本路由器的查询不受影响。'));
+		o.default = '1';
+		o.rmempty = false;
 
 		/* Advanced */
 		o = s.taboption('advanced', form.Value, 'control_url', _('控制服务器'),

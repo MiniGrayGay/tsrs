@@ -16,7 +16,7 @@
 | `pack-apk.sh` | 不经过 OpenWrt 编译系统，直接打出 25.12 的 apk（未签名，安装时加 `--allow-untrusted`） |
 | `openwrt/tsrsd/` | OpenWrt/ImmortalWrt 包：Makefile、procd init 脚本、UCI 配置、用于建立 fw4 区域的 uci-defaults |
 | `dist/` | 已打好的 apk：`aarch64_cortex-a53`（filogic，31.1 用这个）、`aarch64_generic`（armsr，测试用） |
-| `lab/` | 实验环境（netns 加 Headscale）和测试脚本 |
+| `lab/` | 实验环境（netns 加 Headscale）和测试脚本；`lab/passwall2/` 是和 PassWall2 共存的测试 |
 | `android/` | 车机（GS5，Android 4.4.2，i.MX6）用的启停脚本 `tsrsd-car.sh` 和接入说明 `README-car.md` |
 
 ## 构建
@@ -63,10 +63,42 @@ logread -e tsrsd
   - `--dns`：指定 DNS 服务器。没有 `/etc/resolv.conf` 时会自动读安卓的 `getprop`。
   - `--resolve HOST`：测试域名解析。
   - `--ip-cmd`：指定用哪个 `ip` 程序。
-  - `--fwmark`：自定义 socket 标记值。
+  - `--fwmark`：自定义 socket 标记值。程序默认 `0x80000`，OpenWrt 包的 init 传 `0x800ff`（见下面"与 PassWall2 共存"）。
+  - `--tcp-fwmark`：控制服务器和 DERP 的 TCP 连接单独用另一个标记。
+  - `--passwall2`：把对端宣告的公网网段加进 PassWall2 的直连集合。
   - `--port`：直连 UDP 端口，IPv4 和 IPv6 共用（IPv6 socket 设了 `IPV6_V6ONLY`），默认 41641，与 tailscaled 相同；0 表示随机，端口被占用时自动改用随机端口。
 - 直连端口放行（0.1.0-r5 起）：UCI `port`（默认 `41641`）和 `open_port`（默认 `1`）。启用时 init 脚本写 `/usr/share/nftables.d/chain-pre/input_wan/90-tsrsd-port.nft`，在 wan 区域放行这个 UDP 端口（IPv4 和 IPv6），内容变了才重载防火墙；关闭 tsrsd、关掉 `open_port` 或端口设为 0 时删除。IPv6 没有 NAT，不放行的话对端主动发来的 disco 会被 wan 的 input 策略丢掉。
 - STUN 只用控制服务器下发的 DERP 列表（0.1.0-r4 的小米 STUN 补丁已撤掉，避免和 DERP 看到的映射不一致）。除了每 20 秒一次，本机地址或默认路由接口变化（例如 PPPoE 重拨）后约 2 秒也会重新 STUN。
+
+## 与 PassWall2 共存（0.1.0-r9 起）
+
+PassWall2 的"路由器本机代理"（默认开）会接管 tsrsd 自己的连接：STUN 拿到的是代理服务器的映射，打洞从代理服务器出去，"直连"其实绕了一圈代理；PassWall2 重启时隧道还会断一阵。UDP 总是走 TPROXY，所以 TCP 用 Redirect 模式一样中招。
+
+| 冲突 | r9 的处理 |
+|---|---|
+| STUN、打洞、直连 UDP 被代理；PassWall2 重启时已有连接的标记被清掉 | 标记改成 `0x800ff`：低 8 位 `ff` 是 PassWall2 给自己内核留的绕过标记，`0xff0000` 部分照旧命中 tsrsd 的策略规则 |
+| 控制服务器、DERP 的 TCP | LuCI"设置 → 与 PassWall2 共存"里选：直连（默认），或跟随 PassWall2（标记 `0x80000`）。UCI `control_via`=`direct`/`proxy` |
+| FakeDNS 给出 198.18.x.x / 2001:2::/48 假地址 | 连假地址时去掉绕过标记，交给 PassWall2 还原；10 秒连不上就重新解析。STUN 跳过假地址 |
+| 局域网设备（例如自己装了 Tailscale 的）经代理访问 `对端:41641` 收不到回包，或 tsrsd 重启后抢不到 41641 | 内核代替对端回包时要绑定 `对端:41641`，和 tsrsd 的 `0.0.0.0:41641` 冲突；现在 tsrsd 的 UDP socket 允许共用端口（`SO_REUSEADDR`） |
+| 对端宣告的公网网段被代理 | 自动加进 `psw2_direct` / `psw2_direct6`，PassWall2 重启后最多 30 秒内补回 |
+| 跨 tailnet 的 DNS 查询被"DNS 重定向"截走 | `/etc/nftables.d/90-tsrsd-dns.nft`，UCI `tailnet_dns`（默认 `1`）。发给本路由器的查询不变 |
+
+只能在 PassWall2 里解决的：
+
+- 远端设备拿这台路由器当 DNS，而 PassWall2 开了 FakeDNS：它会拿到假地址，用不了。关掉 FakeDNS，或者别让远端设备用这台路由器的 DNS。
+- "直连"档加 FakeDNS：按域名连控制服务器仍然经过代理。要完全直连，在分流规则里把 `tailscale.com`（自建则是它的域名）设成直连。自建 DERP 如果只有域名没有 IPv4，也必须这样做，否则没有 STUN。
+- 局域网里自己装了 Tailscale 的设备：它们的打洞仍被代理。在"访问控制"里给这台设备加一条，"UDP不转发端口"选"所有"。
+- 改过 PassWall2 的"直连 IP 列表"：要保留 `100.64.0.0/10`、各私网网段和 `fc00::/7`。
+
+要求 PassWall2 2026-09-09 以后的版本（从那时起按 `mark & 0xff` 判断绕过，更早的只认完整的 `0xff`）。
+
+测试（`lab/passwall2/`，用 PassWall2 7d543f5 自己的 `nftables.sh` 生成规则，xray 26.3.27、sing-box 1.14.12，对端是 Go tailscaled）：两个内核 × TPROXY/Redirect × 开关两档 × FakeDNS 开关，16 种组合全部通过。没测到的：IPv6（测试机内核关了 IPv6，只核对过规则）、iptables 版规则、真实路由器。
+
+```sh
+cd lab/passwall2            # 需要 root；BIN 目录放 xray、sing-box、headscale、tailscale、tailscaled
+./matrix.sh /tmp/out /path/to/tsrsd "direct xray tproxy 0" "proxy sing-box redirect 1"
+./check.py /tmp/out
+```
 
 ## 31.1 已切换到 tsrsd（2026-12-06）
 
@@ -154,7 +186,7 @@ logread -e tsrsd
 ## 已知限制和后续
 
 - 不支持：MagicDNS、出口节点、Tailscale SSH、Taildrop、自动换 key（这个节点要在控制台关掉 key 过期）、端口映射（UPnP/NAT-PMP/PCP）、netcheck（多区域 STUN 判断硬 NAT）。
-- 卸载包不会删除 init 脚本生成的 SNAT 和直连端口规则文件，卸载前先在 LuCI 关闭"启用"，或手动删掉这两个文件再重载防火墙。
+- 卸载包不会删除 init 脚本生成的 SNAT、DNS 和直连端口规则文件，卸载前先在 LuCI 关闭"启用"，或手动删掉这几个文件再重载防火墙。
 - 包过滤没有连接状态跟踪：回程流量也需要 ACL 放行（31.1 本来就是 `NoStatefulFiltering=true`）。
 - 断网后恢复约 50 秒，Go 一般 10 到 20 秒。空闲保活已经解决了"空闲后首包慢"，但断网后重新探测的节奏还可以继续优化。
 - armv7 目标默认关闭了 NEON（Rust 的 musleabihf 目标是 `-neon`），而加密代码目前在 armv7 上也没有 NEON 实现。
