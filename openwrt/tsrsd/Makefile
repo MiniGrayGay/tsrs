@@ -3,14 +3,16 @@
 # Put this directory under package/ (or a local feed), run `make menuconfig`
 # (Network -> VPN -> tsrsd) and build. The binary is a fully static musl build,
 # produced by ../../build.sh, one per target ARCH:
-#   prebuilt/tsrsd-aarch64   (filogic/MT798x: linked with --fix-cortex-a53-843419)
-#   prebuilt/tsrsd-arm       (armv7 hard-float)
+#   prebuilt/tsrsd-aarch64   (filogic: MT7986, MT7988, ...; linked with --fix-cortex-a53-843419)
+#   prebuilt/tsrsd-x86_64    (x86/64)
+# prebuilt/tsrsd-arm is the build for the Android head unit: it needs a Cortex-A9 with NEON and
+# doesn't know the options this package's init script passes, so there is no arm package.
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=tsrsd
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 PKG_LICENSE:=BSD-3-Clause
 PKG_LICENSE_FILES:=LICENSE
 
@@ -21,7 +23,7 @@ define Package/tsrsd
   CATEGORY:=Network
   SUBMENU:=VPN
   TITLE:=Tailscale-compatible kernel-TUN subnet router (tailscale-rs, prototype)
-  DEPENDS:=@(aarch64||arm) +kmod-tun +ip-full
+  DEPENDS:=@(aarch64||x86_64) +kmod-tun +ip-full
 endef
 
 define Package/tsrsd/description
@@ -33,6 +35,14 @@ endef
 define Package/tsrsd/conffiles
 /etc/config/tsrsd
 /etc/tsrsd/
+endef
+
+# opkg stops the service before an upgrade, apk (OpenWrt 25.12) doesn't: "start" would then leave the
+# old process running if no option changed, and LuCI wouldn't find it, as its program file is gone.
+# Same text as TSRSD_POSTINST in ../../pack-common.sh.
+define Package/tsrsd/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || [ "$${PKG_UPGRADE}" != 1 ] || /etc/init.d/tsrsd restart
 endef
 
 define Build/Compile

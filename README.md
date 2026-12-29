@@ -5,18 +5,37 @@
 - 基线：tailscale-rs `ba4cd06`（2026-12-03）加 `patches/common/` 和 `patches/router/` 或 `patches/car/`（见“补丁分组”），kameo 0.21.1 打上 `patches/kameo-0.21.1-forward-fix.diff`。
 - 状态：**原型**。实验环境和开发板上的三层测试全部通过（见下文）。还没上过真实的 31.1。
 
+## 哪台设备用哪个包
+
+| 设备 | CPU | OpenWrt target | 包架构 | 编译 |
+|---|---|---|---|---|
+| x86-64 软路由 / 虚拟机 | 任何 64 位 x86 | `x86/64` | `x86_64` | `./build.sh x86_64` |
+| MT7986A | 4× Cortex-A53 | `mediatek/filogic` | `aarch64_cortex-a53` | `./build.sh aarch64` |
+| MT7988DV | Cortex-A73 | `mediatek/filogic` | `aarch64_cortex-a53` | `./build.sh aarch64` |
+| i.MX6 车机（不是 OpenWrt） | Cortex-A9 | 无 | 不打包 | `./build.sh arm`，见 `android/README-car.md` |
+
+不确定时在路由器上看 `. /etc/openwrt_release; echo $DISTRIB_ARCH`，要和包名里的架构一致。
+
+| 系统版本 | 格式 | tsrsd | LuCI 界面 |
+|---|---|---|---|
+| 25.12（官方 OpenWrt、ImmortalWrt） | apk | `dist/tsrsd-版本-架构.apk` | `dist/luci-app-tsrsd-版本-noarch.apk` |
+| 24.10（例如 MT798X-6.6-24.10） | ipk | `dist/24.10/tsrsd_版本_架构.ipk` | `dist/24.10/luci-app-tsrsd_版本_all.ipk` |
+
+- MT7988 是 Cortex-A73，但 OpenWrt 把整个 filogic 都按 `cortex-a53` 编译，两者都是 ARMv8.0 指令集。程序里更新的指令（LSE 原子操作、SHA3）运行时检测到才用；A53 的勘误修正在 A73 上没有副作用。
+- x86-64 版不要求 AVX：加密部分运行时检测，在模拟的 Core 2（没有 AES-NI 和 AVX）上也能正常登录和传输。
+
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
 | `patches/` | 对 tailscale-rs 和 kameo 的补丁 |
 | `build.sh` | 从零拉源码、打补丁、交叉编译出静态 musl 程序，放到 `openwrt/tsrsd/prebuilt/` |
-| `pack-luci-apk.sh` | 打 `luci-app-tsrsd`（noarch）。可以传一个 key 文件作为参数，打出输入框预填 key 的测试版，文件名带 `TESTKEY`，不要外传 |
+| `pack-luci-apk.sh`、`pack-luci-ipk.sh` | 打 `luci-app-tsrsd`（所有架构通用），分别是 25.12 的 apk 和 24.10 的 ipk。可以传一个 key 文件作为参数，打出输入框预填 key 的测试版，文件名带 `TESTKEY`，不要外传 |
 | `openwrt/luci-app-tsrsd/` | LuCI 界面，位置在"服务 → Tailscale (tsrsd)"，分三页：<br>• 概览：连接状态、节点名和 tailnet、地址、密钥过期时间、最近的错误；登录（auth key 或浏览器登录链接）；发布的子网是否已批准、收到的对端子网；启动、停止、重启；"换账号 / 重新登录…"<br>• 设置：基本 / 网络和直连 / 高级，没有登录相关的项<br>• 日志：最近 100–3000 行，可只看当前进程，自动刷新 |
-| `pack-apk.sh` | 不经过 OpenWrt 编译系统，直接打出 25.12 的 apk（未签名，安装时加 `--allow-untrusted`） |
+| `pack-apk.sh`、`pack-ipk.sh` | 不经过 OpenWrt 编译系统，直接打出 25.12 的 apk（要用 docker；未签名，安装时加 `--allow-untrusted`）和 24.10 的 ipk（只要 tar、gzip）。包里放什么、安装脚本是什么，都在 `pack-common.sh`，两种格式共用 |
 | `openwrt/tsrsd/` | OpenWrt/ImmortalWrt 包：Makefile、procd init 脚本、UCI 配置、用于建立 fw4 区域的 uci-defaults |
-| `dist/` | 已打好的 apk：`aarch64_cortex-a53`（filogic，31.1 用这个）、`aarch64_generic`（armsr，测试用） |
-| `lab/` | 实验环境（netns 加 Headscale）和测试脚本；`lab/passwall2/` 是和 PassWall2 共存的测试 |
+| `dist/` | 已打好的旧版包（r1–r4，只有 aarch64）：`aarch64_cortex-a53`（filogic，31.1 用这个）、`aarch64_generic`（armsr，测试用）。新版自己编译打包，见“构建” |
+| `lab/` | 实验环境（netns 加 Headscale）和测试脚本；`lab/passwall2/` 是和 PassWall2 共存的测试；`lab/owrt-pkg.sh` 在真的 ImmortalWrt x86-64 系统里装、升级、卸载这几个包 |
 | `android/` | 车机（GS5，Android 4.4.2，i.MX6）用的启停脚本 `tsrsd-car.sh` 和接入说明 `README-car.md` |
 
 ## 补丁分组
@@ -36,31 +55,45 @@
 
 想单独撤掉其中某一处时，合并前的一个个补丁在 git 历史里：`git log -- patches/common` 找到"补丁合并成 8 个"那次提交，看它的上一个提交。
 
-`./build.sh aarch64` 用 common + router（`opt-level=z`），`./build.sh arm` 用 common + car（`opt-level=3`）。
+`./build.sh aarch64` 和 `./build.sh x86_64` 用 common + router（`opt-level=z`），`./build.sh arm` 用 common + car（`opt-level=3`）。
 router 和 car 都直接接在 common 后面，不能叠在一起用。改了补丁后，`build.sh` 会拒绝复用旧源码树，把 `$WORK/router` 或 `$WORK/car` 移走再编。
 
 ## 构建
 
 ```sh
-./build.sh aarch64                     # 输出 openwrt/tsrsd/prebuilt/tsrsd-aarch64（约 8 MB，xz 压缩后约 2.8 MB）
-./pack-apk.sh aarch64 aarch64_cortex-a53
+./build.sh x86_64 aarch64          # 输出 openwrt/tsrsd/prebuilt/tsrsd-x86_64（约 10.8 MB）和 tsrsd-aarch64（约 8.5 MB）
+
+./pack-apk.sh x86_64               # 25.12：dist/tsrsd-…-x86_64.apk
+./pack-apk.sh aarch64              # 25.12：dist/tsrsd-…-aarch64_cortex-a53.apk
+./pack-luci-apk.sh                 # 25.12：LuCI
+
+./pack-ipk.sh x86_64               # 24.10：dist/24.10/tsrsd_…_x86_64.ipk
+./pack-ipk.sh aarch64              # 24.10：dist/24.10/tsrsd_…_aarch64_cortex-a53.ipk
+./pack-luci-ipk.sh                 # 24.10：LuCI
 ```
 
 - 依赖：rustup/cargo、zig（编译 aws-lc 的 C 代码）、clang 和 ld.lld（链接器）。
 - 必须用 lld 链接：它会执行 rustc 为 aarch64 传入的 `--fix-cortex-a53-843419`（Cortex-A53 勘误修正）。zig 的链接器不支持这个参数。
 - 编译配置：`opt-level=z`（arm 为 3）、`lto`、`codegen-units=1`、`panic=unwind`。用 `unwind` 而不用 `abort`，是为了让单个 actor 的 panic 由框架接住并重启，而不是让整个进程退出；代价是压缩后多约 0.5 MB。
-- 放进固件编译：把 `openwrt/tsrsd/` 放到 `package/` 下，在 menuconfig 里选 Network → VPN → tsrsd。
+- 放进固件编译：先跑 `build.sh`，把 `openwrt/tsrsd/`（连同 `prebuilt/`）放到 `package/` 下，在 menuconfig 里选 Network → VPN → tsrsd。24.10 和 25.12 的源码树都可以，target 选 `x86/64` 或任何 aarch64；kmod-tun 和 ip-full 会自动选上。LuCI 那个目录放到 `feeds/luci/applications/`。
+- 包里没有 32 位 arm：`prebuilt/tsrsd-arm` 是给车机编译的，需要带 NEON 的 Cortex-A9，也不认识 init 脚本传的参数。
 
 ## 在路由器上使用
 
 ```sh
-apk add --allow-untrusted tsrsd-0.1.0-r1-aarch64_cortex-a53.apk   # 依赖 kmod-tun 和 ip-full
+# 25.12（kmod-tun 和 ip-full 从软件源自动装，所以先 update）
+apk update && apk add --allow-untrusted ./tsrsd-*-x86_64.apk ./luci-app-tsrsd-*-noarch.apk
+# 24.10
+opkg update && opkg install ./tsrsd_*_aarch64_cortex-a53.ipk ./luci-app-tsrsd_*_all.ipk
+
 uci add_list tsrsd.main.advertise_routes='192.168.31.0/24'
 uci commit tsrsd && /etc/init.d/firewall restart
 /usr/libexec/tsrsd-login key tskey-...             # 或 tsrsd-login browser，然后在 LuCI 概览页打开登录链接
 logread -e tsrsd
 ```
 
+- 升级：装新版的包就行，命令和第一次一样，配置、节点身份、地址和防火墙区域都不变，tsrsd 会自动换成新程序（隧道断几秒）。改过的 `/etc/config/tsrsd` 保留，新版的默认配置放在旁边（25.12 叫 `tsrsd.apk-new`，24.10 叫 `tsrsd-opkg`），可以不管。
+- 刷固件（sysupgrade 保留配置）：`/etc/config/tsrsd` 和 `/etc/tsrsd/` 会保留。包本身要重新装，除非编进了固件。用 `pack-apk.sh` 打的旧 apk（31.1 上的 r3 也是）漏了后一项，刷固件会丢掉节点身份：先升到 r11 再刷，或者把 `/etc/tsrsd/` 写进 `/etc/sysupgrade.conf`。
 - 登录不再写在 UCI 里：`tsrsd-login` 把 key 写到 `/var/run/tsrsd/authkey`，tsrsd 用完（登录成功或被拒绝）就删掉。旧配置里的 `auth_key` / `login_mode` 会在下次开机或启动服务时（没启用也会）自动迁移并从配置中删除。
 - `tsrsd-login --new browser|key KEY`：把当前节点身份改名备份（`state.json.bak-时间`），注册成新节点（换账号）。当前身份如果从没登录成功过，直接丢掉不备份。
 - `tsrsd-login restore`：回到最近一次 `--new` 备份的旧节点（key 输错、浏览器没登录完时用）。当前身份已登录的话会先备份，等于互换。
@@ -174,6 +207,25 @@ cd lab/passwall2            # 需要 root；BIN 目录放 xray、sing-box、head
 - 清空 auth key 后重启，tailnet IP 不变。
 - `uci reload` 能让新的 advertise_routes 生效。
 - 内存：**RSS 7.2 MB，其中匿名内存 1.2 MB**。
+
+### x86-64 和两代打包（2026-12-29，`lab/owrt-pkg.sh`，r11 / LuCI r8）
+
+在 ImmortalWrt 24.10.7（opkg）和 25.12.2（apk）的 x86-64 rootfs 容器里，连实验环境的 Headscale 和 Go tailscaled 对端：
+
+- 全新安装、从 r3 升级、同样参数的两个版本之间升级、卸载再装：两个系列全部通过。升级后 tailnet 地址、配置、fw4 区域不变，运行的是新程序。
+- LAN 双向访问对端局域网、直连、wan 端口放行、`tsrsd-login --new` / `restore`、procd 拉起、`sysupgrade -l` 列出节点身份。
+- LuCI 三页用路由器自己的 LuCI JS 渲染，没有报错；启动、停止按钮有效。
+- 修了一处：25.12 的 apk 升级时不停服务，参数没变的话旧进程会一直跑，LuCI 还显示"未运行"。现在升级后自动重启。
+- RSS 约 9.8 MB，其中匿名内存 1.7 MB。
+- `lab/passwall2` 的 16 种组合用 x86-64 版重跑，全部通过。
+- aarch64 版在 qemu 用户态模拟的 Cortex-A53 / A72 上能登录、直连、传输（qemu 没有 A73 型号；模拟时要关掉 `--fwmark`）。
+
+rootfs 里的 kmod-tun 和 ip-full 是替身（容器用宿主机内核）。没测：官方 OpenWrt 25.12.7 的镜像（只对照过源码：functions.sh、rc.common、procd.sh 与测试用的相同，firewall4、procd、apk、nftables 与 ImmortalWrt 25.12 分支同版本）、真实的 MT7986A / MT7988DV、IPv6、完整的固件编译（两棵 25.12 和一棵 24.10 源码树里跑过 `make defconfig`，x86/64 和 filogic 都能选上包和依赖）。
+
+```sh
+OUT=/tmp/new ./pack-ipk.sh x86_64; OUT=/tmp/new ./pack-luci-ipk.sh
+BIN=/目录 lab/owrt-pkg.sh 24.10.7 /tmp/new/24.10         # BIN 里要有 headscale、tailscale、tailscaled
+```
 
 ### 真实 tailnet（官方控制服务器，开发板上的隔离网络命名空间，2026-12-06）
 

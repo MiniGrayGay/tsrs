@@ -1,9 +1,10 @@
 #!/bin/sh
 # Reproducible build of tsrsd static binaries for the OpenWrt package.
 #
-#   ./build.sh [aarch64] [arm]        (default: aarch64)
+#   ./build.sh [aarch64] [x86_64] [arm]        (default: aarch64)
 #
 #   aarch64  routers (kernel 6.x, little memory): patches/common + patches/router, opt-level z
+#   x86_64   OpenWrt x86/64, any 64-bit CPU: same source and options as aarch64
 #   arm      i.MX6 head unit (Android 4.4, kernel 3.0): patches/common + patches/car, opt-level 3
 #
 # Needs: git, cargo/rustup (toolchain from rust-toolchain.toml), zig (C compiler for aws-lc),
@@ -35,7 +36,7 @@ prepare_tree() {
 # kameo 0.21.1 with the forward/try_forward fix, referenced by [patch.crates-io] as ../vendor/kameo
 for arch in $ARCHES; do
   case $arch in
-    aarch64) prepare_tree router; any=router ;;
+    aarch64|x86_64) prepare_tree router; any=router ;;
     arm)     prepare_tree car; any=car ;;
     *) echo "unknown arch $arch" >&2; exit 1 ;;
   esac
@@ -52,7 +53,7 @@ fi
 
 # zig as the C compiler for aws-lc (musl headers for any target). It must not add UBSan.
 ZW="$WORK/zigcc"; mkdir -p "$ZW"
-for t in aarch64-linux-musl arm-linux-musleabihf; do
+for t in aarch64-linux-musl x86_64-linux-musl arm-linux-musleabihf; do
   cat > "$ZW/cc-$t" <<EOF
 #!/bin/sh
 n=\$#; i=0
@@ -67,6 +68,7 @@ mkdir -p "$HERE/openwrt/tsrsd/prebuilt"
 for arch in $ARCHES; do
   case $arch in
     aarch64) rt=aarch64-unknown-linux-musl;      zt=aarch64-linux-musl; extra=""; variant=router; opt=z ;;
+    x86_64)  rt=x86_64-unknown-linux-musl;       zt=x86_64-linux-musl; extra=""; variant=router; opt=z ;;
     arm)     rt=armv7-unknown-linux-musleabihf;  zt=arm-linux-musleabihf; extra="-C target-cpu=cortex-a9"; variant=car; opt=3 ;;  # i.MX6 (Cortex-A9, VFPv3, NEON)
     *) echo "unknown arch $arch" >&2; exit 1 ;;
   esac
