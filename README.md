@@ -2,7 +2,7 @@
 
 把官方 [tailscale-rs](https://github.com/tailscale/tailscale-rs)（Rust 版的 tsnet，上游不支持子网路由和内核 TUN）改造成一个使用内核 TUN 的三层子网路由守护进程，用来在 31.1 这类内存小的路由器上替换 Go 版 tailscaled。
 
-- 基线：tailscale-rs `ba4cd06`（2026-12-03）加 `patches/0*.patch`，kameo 0.21.1 打上 `patches/kameo-0.21.1-forward-fix.diff`。
+- 基线：tailscale-rs `ba4cd06`（2026-12-03）加 `patches/common/` 和 `patches/router/` 或 `patches/car/`（见“补丁分组”），kameo 0.21.1 打上 `patches/kameo-0.21.1-forward-fix.diff`。
 - 状态：**原型**。实验环境和开发板上的三层测试全部通过（见下文）。还没上过真实的 31.1。
 
 ## 目录
@@ -19,6 +19,17 @@
 | `lab/` | 实验环境（netns 加 Headscale）和测试脚本；`lab/passwall2/` 是和 PassWall2 共存的测试 |
 | `android/` | 车机（GS5，Android 4.4.2，i.MX6）用的启停脚本 `tsrsd-car.sh` 和接入说明 `README-car.md` |
 
+## 补丁分组
+
+| 目录 | 用途 |
+|---|---|
+| `patches/common/` | 两边共用：tsrsd 本体、子网路由、稳定性和直连修复、NEON 会话加密（移植自上游 #560） |
+| `patches/router/` | 只给 6.x 内核、内存小的路由器：给收发队列加上限（`--queue-limit KB`，每个队列默认 1024，0 = 不限）；与 PassWall2 共存（`--tcp-fwmark`、`--passwall2`） |
+| `patches/car/` | 只给 i.MX6 车机（Android 4.4、内核 3.0）：内置 DNS、`getprop`、`/dev/tun`、busybox `ip`、`throw` 路由降级；带 `--dns`、`--ip-cmd`、`--resolve` |
+
+`./build.sh aarch64` 用 common + router（`opt-level=z`），`./build.sh arm` 用 common + car（`opt-level=3`）。
+router 和 car 都直接接在 common 后面，不能叠在一起用。改了补丁后，`build.sh` 会拒绝复用旧源码树，把 `$WORK/router` 或 `$WORK/car` 移走再编。
+
 ## 构建
 
 ```sh
@@ -28,7 +39,7 @@
 
 - 依赖：rustup/cargo、zig（编译 aws-lc 的 C 代码）、clang 和 ld.lld（链接器）。
 - 必须用 lld 链接：它会执行 rustc 为 aarch64 传入的 `--fix-cortex-a53-843419`（Cortex-A53 勘误修正）。zig 的链接器不支持这个参数。
-- 编译配置：`opt-level=z`、`lto`、`codegen-units=1`、`panic=unwind`。用 `unwind` 而不用 `abort`，是为了让单个 actor 的 panic 由框架接住并重启，而不是让整个进程退出；代价是压缩后多约 0.5 MB。
+- 编译配置：`opt-level=z`（arm 为 3）、`lto`、`codegen-units=1`、`panic=unwind`。用 `unwind` 而不用 `abort`，是为了让单个 actor 的 panic 由框架接住并重启，而不是让整个进程退出；代价是压缩后多约 0.5 MB。
 - 放进固件编译：把 `openwrt/tsrsd/` 放到 `package/` 下，在 menuconfig 里选 Network → VPN → tsrsd。
 
 ## 在路由器上使用
@@ -56,16 +67,16 @@ logread -e tsrsd
   - `5270 → 52`
 
   tsrsd 自己的底层 socket（连控制服务器、DERP、STUN/disco、WireGuard）都打上 `SO_MARK 0x80000`，所以不会被路由回隧道。
-- 内核不支持 `suppress_prefixlength`（低于 3.12，例如车机）或者用的是 busybox `ip` 时，会自动降级：在表 52 里给本地网段加 `throw` 路由，fwmark 防回环照常生效。带标记的包遇到"不可达"时，改用"表 53 里放一条 `unreachable default`"实现，不用 `unreachable` 规则动作，因为 busybox 不支持。
+- （仅车机版）内核不支持 `suppress_prefixlength`（低于 3.12，例如车机）或者用的是 busybox `ip` 时，会自动降级：在表 52 里给本地网段加 `throw` 路由，fwmark 防回环照常生效。带标记的包遇到"不可达"时，改用"表 53 里放一条 `unreachable default`"实现，不用 `unreachable` 规则动作，因为 busybox 不支持。
 - `--table main`：不加任何策略规则，路由直接写进主表。没有 fwmark 防护，不要同时开 accept-routes。一般用不上，默认的降级方案就够了。
 - 其他参数：
   - `--no-keepalive`：关闭对子网路由器对端的空闲保活。
-  - `--dns`：指定 DNS 服务器。没有 `/etc/resolv.conf` 时会自动读安卓的 `getprop`。
-  - `--resolve HOST`：测试域名解析。
-  - `--ip-cmd`：指定用哪个 `ip` 程序。
+  - `--dns`（仅车机版）：指定 DNS 服务器。没有 `/etc/resolv.conf` 时会自动读安卓的 `getprop`。
+  - `--resolve HOST`（仅车机版）：测试域名解析。
+  - `--ip-cmd`（仅车机版）：指定用哪个 `ip` 程序。
   - `--fwmark`：自定义 socket 标记值。程序默认 `0x80000`，OpenWrt 包的 init 传 `0x800ff`（见下面"与 PassWall2 共存"）。
-  - `--tcp-fwmark`：控制服务器和 DERP 的 TCP 连接单独用另一个标记。
-  - `--passwall2`：把对端宣告的公网网段加进 PassWall2 的直连集合。
+  - `--tcp-fwmark`（仅路由器版）：控制服务器和 DERP 的 TCP 连接单独用另一个标记。
+  - `--passwall2`（仅路由器版）：把对端宣告的公网网段加进 PassWall2 的直连集合。
   - `--port`：直连 UDP 端口，IPv4 和 IPv6 共用（IPv6 socket 设了 `IPV6_V6ONLY`），默认 41641，与 tailscaled 相同；0 表示随机，端口被占用时自动改用随机端口。
 - 直连端口放行（0.1.0-r5 起）：UCI `port`（默认 `41641`）和 `open_port`（默认 `1`）。启用时 init 脚本写 `/usr/share/nftables.d/chain-pre/input_wan/90-tsrsd-port.nft`，在 wan 区域放行这个 UDP 端口（IPv4 和 IPv6），内容变了才重载防火墙；关闭 tsrsd、关掉 `open_port` 或端口设为 0 时删除。IPv6 没有 NAT，不放行的话对端主动发来的 disco 会被 wan 的 input 策略丢掉。
 - STUN 只用控制服务器下发的 DERP 列表（0.1.0-r4 的小米 STUN 补丁已撤掉，避免和 DERP 看到的映射不一致）。除了每 20 秒一次，本机地址或默认路由接口变化（例如 PPPoE 重拨）后约 2 秒也会重新 STUN。
@@ -189,8 +200,8 @@ cd lab/passwall2            # 需要 root；BIN 目录放 xray、sing-box、head
 - 卸载包不会删除 init 脚本生成的 SNAT、DNS 和直连端口规则文件，卸载前先在 LuCI 关闭"启用"，或手动删掉这几个文件再重载防火墙。
 - 包过滤没有连接状态跟踪：回程流量也需要 ACL 放行（31.1 本来就是 `NoStatefulFiltering=true`）。
 - 断网后恢复约 50 秒，Go 一般 10 到 20 秒。空闲保活已经解决了"空闲后首包慢"，但断网后重新探测的节奏还可以继续优化。
-- armv7 目标默认关闭了 NEON（Rust 的 musleabihf 目标是 `-neon`），而加密代码目前在 armv7 上也没有 NEON 实现。
+- armv7 的 Rust 代码仍不用 NEON，但隧道数据的加解密已换成 aws-lc，运行时检测到 NEON 就启用；Cortex-A9 上的实际提速还没测。
 - 车机上还没实际跑过（见 `android/README-car.md` 末尾的待验证项）。
-- 大流量时 RSS 会涨到约 23 MB，因为数据通道是无界队列，可以改成有界并加背压。
+- 满载 RSS 约 23 MB 是加队列上限之前测的；路由器版现在有 `--queue-limit`，满载内存还没重新测。车机版的队列仍然没有上限。
 - apk 未签名；正式使用应放进你自己的固件编译，或者用你的 key 签名。
 - 上游 tailscale-rs 每月都有不兼容变更，而且目前不接收外部 PR，这些补丁需要自己维护。

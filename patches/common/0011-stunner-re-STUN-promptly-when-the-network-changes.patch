@@ -1,7 +1,7 @@
-From 97ea9b4b59bcb3561522e549a54ee6cbd53b1316 Mon Sep 17 00:00:00 2001
+From 3c34bd1118d48c608771061ee8c25ecbdddd96e8 Mon Sep 17 00:00:00 2001
 From: tsrs-proto <tsrs-proto@localhost>
 Date: Sat, 12 Dec 2026 18:57:08 +0000
-Subject: [PATCH 12/12] stunner: re-STUN promptly when the network changes
+Subject: [PATCH 11/14] stunner: re-STUN promptly when the network changes
 
 Like tailscaled's ReSTUN on link change: subscribe to netmon and, when this
 node's (non-tailnet, non-loopback) addresses or default-route interfaces
@@ -14,7 +14,7 @@ routes on our own TUN, doesn't trigger it.
  1 file changed, 106 insertions(+), 2 deletions(-)
 
 diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
-index 433d938..d45a108 100644
+index 3bb0aba..511a89c 100644
 --- a/crates/ts_runtime/src/stunner.rs
 +++ b/crates/ts_runtime/src/stunner.rs
 @@ -1,5 +1,7 @@
@@ -168,5 +168,5 @@ index 433d938..d45a108 100644
      type Reply = ();
  
 -- 
-2.43.0
+2.56.1
 

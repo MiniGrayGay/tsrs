@@ -1,4 +1,4 @@
-From 7eebb9c4514f4b70628ef51f2c980a4bb9f73b3e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Mon, 28 Dec 2026 16:48:22 +0000
 Subject: [PATCH] direct: share the UDP port with transparent proxies' reply
@@ -15,10 +15,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  1 file changed, 106 insertions(+), 37 deletions(-)
 
 diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
-index 6f8804b..3224dc1 100644
+index 9a9db0a..7555333 100644
 --- a/crates/utils/ts_util/src/sockmark.rs
 +++ b/crates/utils/ts_util/src/sockmark.rs
-@@ -295,21 +295,58 @@ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
+@@ -130,21 +130,58 @@ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
  
  /// Like [`udp_bind`], but an IPv6 address gets an IPv6-only socket (`IPV6_V6ONLY`), so an IPv4
  /// socket can share the same port number (as tailscaled's udp4/udp6 sockets do).
@@ -71,12 +71,12 @@ index 6f8804b..3224dc1 100644
      };
 +    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 +}
- 
++
 +/// A non-blocking UDP socket bound to `addr`, optionally with `SO_REUSEADDR` set before binding.
 +#[cfg(target_os = "linux")]
 +fn udp_bind_opts(addr: SocketAddr, reuse: bool) -> io::Result<std::net::UdpSocket> {
 +    use std::os::fd::FromRawFd;
-+
+ 
 +    let family = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
      // SAFETY: plain socket(2); the fd is owned by `sock` right after.
      let fd = unsafe {
@@ -85,7 +85,7 @@ index 6f8804b..3224dc1 100644
      };
      if fd < 0 {
          return Err(io::Error::last_os_error());
-@@ -317,41 +354,47 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+@@ -152,41 +189,47 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
      // SAFETY: fd is a fresh, valid socket we own.
      let sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
  
@@ -162,7 +162,7 @@ index 6f8804b..3224dc1 100644
      Ok(sock)
  }
  
-@@ -395,6 +438,32 @@ mod tests {
+@@ -212,6 +255,32 @@ mod tests {
          }
      }
  

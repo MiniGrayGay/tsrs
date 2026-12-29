@@ -4,7 +4,7 @@
 
 - 格式：ARMv7 EABI5 hard-float，musl 完全静态链接，不加载 `/system/lib` 里的任何库。所以 NDK 的 softfp 调用约定对它没有影响；只要 CPU 支持 VFPv3 就能跑。
 - 编译参数：`-C target-cpu=cortex-a9`。
-- 大小：约 7.9 MB，xz 压缩后约 2.5 MB。
+- 大小：约 13 MB（opt-level 3）。
 
 ## 在 EngineerMode 里的路径（以 `EngineRuntime.java` 为准）
 

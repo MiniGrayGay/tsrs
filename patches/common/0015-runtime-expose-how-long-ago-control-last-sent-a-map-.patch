@@ -1,8 +1,7 @@
-From 2e872074d59b882fa3bb4617b38b0adcb5c9b0d8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Mon, 14 Dec 2026 06:07:19 +0000
-Subject: [PATCH] runtime: expose how long ago control last sent a map
- response
+Subject: [PATCH] runtime: expose how long ago control last sent a map response
 
 A control server that stops answering (network cut, server down) often leaves the long-poll
 connection looking open: nothing errors, the map stream just goes quiet. Control sends

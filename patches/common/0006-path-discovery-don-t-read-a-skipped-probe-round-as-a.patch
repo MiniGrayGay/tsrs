@@ -1,0 +1,64 @@
+From 2b7ca96d440acd7722eb6a4cee1c057bb5b7145b Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Fri, 25 Dec 2026 15:28:36 +0800
+Subject: [PATCH 06/14] path discovery: don't read a skipped probe round as a
+ dead path
+
+---
+ crates/ts_runtime/src/path_discoverer.rs | 23 ++++++++++++++++-------
+ 1 file changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/crates/ts_runtime/src/path_discoverer.rs b/crates/ts_runtime/src/path_discoverer.rs
+index 1014e37..45c2097 100644
+--- a/crates/ts_runtime/src/path_discoverer.rs
++++ b/crates/ts_runtime/src/path_discoverer.rs
+@@ -372,6 +372,10 @@ impl PeerPd {
+         self.tx_lookup.clear();
+         self.previous_probe_latencies.clear();
+ 
++        // Whether a probe round was actually in flight. Rounds can be skipped (idle keepalive
++        // mode only pings the current path), and "no results" must not be read as "path dead".
++        let had_round = !self.current_probes.is_empty();
++
+         for (ep, state) in self.current_probes.drain() {
+             let ProbeState::Success { latency, transport } = state else {
+                 tracing::trace!(?ep, "probe did not succeed before next start_probe");
+@@ -386,12 +390,14 @@ impl PeerPd {
+         // Publish the best path of the round that just ended -- including `None` when nothing
+         // answered, so traffic falls back to DERP instead of black-holing on a dead direct path
+         // (previously only an empty -> non-empty transition was ever published).
+-        let best = self
+-            .previous_probe_latencies
+-            .iter()
+-            .min_by_key(|&(_, dur)| dur)
+-            .map(|((transport, ep), _latency)| (*transport, ep.clone()));
+-        self.publish_best(best).await;
++        if had_round {
++            let best = self
++                .previous_probe_latencies
++                .iter()
++                .min_by_key(|&(_, dur)| dur)
++                .map(|((transport, ep), _latency)| (*transport, ep.clone()));
++            self.publish_best(best).await;
++        }
+ 
+         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
+         // already filtered at reception-time by Endpoint::is_disco_coordinator.
+@@ -795,10 +801,13 @@ impl Message<IncomingDiscoMsg> for PeerPd {
+ 
+         tracing::trace!("got pong");
+ 
+-        if let Some((tx, _, _)) = &self.keepalive_inflight
++        if let Some((tx, ep, sent)) = &self.keepalive_inflight
+             && *tx == pong.tx_id
+         {
+             self.keepalive_ok = true;
++            // Keep a latency for the kept-alive path so the next full round compares fairly.
++            self.previous_probe_latencies
++                .insert((msg.transport, ep.clone()), Instant::now() - *sent);
+             tracing::trace!(peer_id = %self.peer_id, "keepalive pong");
+             return;
+         }
+-- 
+2.56.1
+

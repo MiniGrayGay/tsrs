@@ -1,4 +1,4 @@
-From f192db860325c900349043071a6f19da078622b0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Mon, 28 Dec 2026 16:47:58 +0000
 Subject: [PATCH] sockmark: PassWall2 bypass bits, FakeDNS addresses, separate
@@ -19,24 +19,25 @@ needed for that. On top of it:
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- crates/ts_runtime/src/stunner.rs     | 15 ++++-
- crates/tsrsd/src/main.rs             | 44 ++++++++++---
- crates/utils/ts_util/src/sockmark.rs | 98 +++++++++++++++++++++++++---
- 3 files changed, 136 insertions(+), 21 deletions(-)
+ crates/ts_runtime/src/stunner.rs     |  16 +++-
+ crates/tsrsd/src/main.rs             |  44 ++++++++---
+ crates/utils/ts_util/src/sockmark.rs | 108 ++++++++++++++++++++++++---
+ 3 files changed, 146 insertions(+), 22 deletions(-)
 
 diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
-index d45a108..044d7cb 100644
+index 511a89c..2812280 100644
 --- a/crates/ts_runtime/src/stunner.rs
 +++ b/crates/ts_runtime/src/stunner.rs
-@@ -261,12 +261,21 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
+@@ -261,12 +261,22 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
  
          // Loop over these servers separately since we can't hold a kv store iterator over an await point.
          for host in use_dns {
--            let addr = ts_util::sockmark::resolve(&host.0, host.1)
-+            let addrs = ts_util::sockmark::resolve(&host.0, host.1)
+-            let addr = tokio::net::lookup_host(host)
++            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&host)
                  .await
 -                .ok()
--                .and_then(|x| x.into_iter().next());
+-                .and_then(|mut x| x.next());
++                .map(Iterator::collect)
 +                .unwrap_or_default();
 +
 +            // A FakeDNS placeholder only means something to the proxy that made it up. STUN must
@@ -54,10 +55,10 @@ index d45a108..044d7cb 100644
              };
  
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index f959daf..e690032 100644
+index 09160da..26908b3 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -48,7 +48,11 @@ usage: tsrsd --state FILE [options]
+@@ -45,7 +45,11 @@ usage: tsrsd --state FILE [options]
    --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
                              like tailscaled; 0 = random). Falls back to random if taken
    --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
@@ -70,25 +71,25 @@ index f959daf..e690032 100644
    --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
                              policy rules make the main table win except for its default route.
                              'main' installs routes in the main table without policy rules
-@@ -69,6 +73,7 @@ struct Args {
+@@ -66,6 +70,7 @@ struct Args {
      route_poll: u64,
      table: String,
      fwmark: u32,
 +    tcp_fwmark: Option<u32>,
      keepalive: bool,
-     dns: Vec<IpAddr>,
-     ip_cmd: String,
-@@ -93,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
+     threads: usize,
+     queue_limit: usize,
+@@ -88,6 +93,7 @@ fn parse_args() -> Result<Args, String> {
          route_poll: 5,
          table: "52".into(),
          fwmark: 0x80000,
 +        tcp_fwmark: None,
          keepalive: true,
-         dns: vec![],
-         ip_cmd: "ip".into(),
-@@ -141,14 +147,8 @@ fn parse_args() -> Result<Args, String> {
-             "--resolve" => a.resolve = Some(val("--resolve")?),
+         threads: 1,
+         queue_limit: 1024,
+@@ -128,14 +134,8 @@ fn parse_args() -> Result<Args, String> {
              "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
+             "--queue-limit" => a.queue_limit = val("--queue-limit")?.parse().map_err(|e| format!("--queue-limit: {e}"))?,
              "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
 -            "--fwmark" => {
 -                let v = val("--fwmark")?;
@@ -103,8 +104,8 @@ index f959daf..e690032 100644
              "-h" | "--help" => return Err(String::new()),
              other => return Err(format!("unknown argument {other}")),
          }
-@@ -157,9 +157,30 @@ fn parse_args() -> Result<Args, String> {
-     if a.state.as_os_str().is_empty() && a.resolve.is_none() {
+@@ -144,9 +144,30 @@ fn parse_args() -> Result<Args, String> {
+     if a.state.as_os_str().is_empty() {
          return Err("--state is required".into());
      }
 +    // Both marks must hit the same policy rules (see `rules`), or TCP loses the loop protection.
@@ -131,33 +132,33 @@ index f959daf..e690032 100644
 +    .map_err(|e| format!("{name}: {e}"))
 +}
 +
- static IP_CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
- 
- fn ip_cmd() -> Command {
-@@ -193,7 +214,7 @@ fn rules(add: bool, table: &str, fwmark: u32) -> bool {
+ /// Run `ip ARGS...`, logging failures. Returns whether it succeeded.
+ fn ip(args: &[&str]) -> bool {
+     match Command::new("ip").args(args).output() {
+@@ -169,7 +190,7 @@ fn rules(add: bool, table: &str, fwmark: u32) {
+         return;
      }
-     let mut suppress_ok = true;
      let op = if add { "add" } else { "del" };
 -    let mark = format!("{fwmark:#x}/0xff0000");
 +    let mark = format!("{fwmark:#x}/{FWMARK_MASK:#x}");
      for fam in ["-4", "-6"] {
          // Remove leftovers from a previous run first so rules don't pile up.
          if add {
-@@ -337,6 +358,9 @@ fn main() {
+@@ -247,6 +268,9 @@ fn main() {
  
  async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      ts_util::sockmark::set_socket_mark(args.fwmark);
 +    if let Some(mark) = args.tcp_fwmark {
 +        ts_util::sockmark::set_tcp_socket_mark(mark);
 +    }
-     let _ = IP_CMD.set(args.ip_cmd.clone());
-     let dns = pick_dns(&args.dns);
-     if !dns.is_empty() {
+     tailscale::set_packet_queue_limit(args.queue_limit.saturating_mul(1024));
+     // A new identity (no state yet) isn't registered until its login completes.
+     if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
 diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
-index c63a188..6f8804b 100644
+index 948a85f..9a9db0a 100644
 --- a/crates/utils/ts_util/src/sockmark.rs
 +++ b/crates/utils/ts_util/src/sockmark.rs
-@@ -5,6 +5,12 @@
+@@ -5,17 +5,42 @@
  //! endpoint that happens to sit inside an advertised subnet get routed back into the tunnel and
  //! loop. tailscaled solves this by marking its sockets (0x80000) and adding policy rules that
  //! send marked packets to the main table; [`set_socket_mark`] enables the same here.
@@ -169,8 +170,12 @@ index c63a188..6f8804b 100644
 +//! proxy, see [`is_fake_ip`].
  
  use core::sync::atomic::{AtomicU32, Ordering};
- use std::{
-@@ -21,10 +27,26 @@ use std::{
+-use std::{io, net::SocketAddr};
++use std::{
++    format, io,
++    net::{IpAddr, SocketAddr},
++};
+ 
  use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, UdpSocket, lookup_host};
  
  static MARK: AtomicU32 = AtomicU32::new(0);
@@ -197,7 +202,7 @@ index c63a188..6f8804b 100644
  }
  
  /// The currently configured socket mark (0 = none).
-@@ -32,9 +54,30 @@ pub fn socket_mark() -> u32 {
+@@ -23,9 +48,30 @@ pub fn socket_mark() -> u32 {
      MARK.load(Ordering::Relaxed)
  }
  
@@ -230,7 +235,7 @@ index c63a188..6f8804b 100644
      if mark == 0 {
          return Ok(());
      }
-@@ -61,7 +104,7 @@ fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
+@@ -43,7 +89,7 @@ fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
  }
  
  #[cfg(not(target_os = "linux"))]
@@ -239,9 +244,9 @@ index c63a188..6f8804b 100644
      Ok(())
  }
  
-@@ -105,8 +148,20 @@ pub async fn tcp_connect(target: impl Target) -> io::Result<TcpStream> {
+@@ -52,8 +98,20 @@ pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
      let mut last_err = None;
-     for addr in resolve(&host, port).await? {
+     for addr in lookup_host(addr).await? {
          let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
 -        apply(&sock)?;
 -        match sock.connect(addr).await {
@@ -252,7 +257,7 @@ index c63a188..6f8804b 100644
 +                .unwrap_or_else(|_| {
 +                    Err(io::Error::new(
 +                        io::ErrorKind::TimedOut,
-+                        format!("{host}: no answer from FakeDNS address {}", addr.ip()),
++                        format!("no answer from FakeDNS address {}", addr.ip()),
 +                    ))
 +                })
 +        } else {
@@ -262,7 +267,7 @@ index c63a188..6f8804b 100644
              Ok(stream) => return Ok(stream),
              Err(e) => last_err = Some(e),
          }
-@@ -234,7 +289,7 @@ fn parse_a(r: &[u8]) -> Vec<Ipv4Addr> {
+@@ -66,7 +124,7 @@ pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
  /// Like [`UdpSocket::bind`], but marks the socket.
  pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
      let sock = UdpSocket::bind(addr).await?;
@@ -271,7 +276,7 @@ index c63a188..6f8804b 100644
      Ok(sock)
  }
  
-@@ -248,7 +303,7 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+@@ -80,7 +138,7 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
          let sock = std::net::UdpSocket::bind(addr)?;
          sock.set_nonblocking(true)?;
          let sock = UdpSocket::from_std(sock)?;
@@ -280,7 +285,7 @@ index c63a188..6f8804b 100644
          return Ok(sock);
      };
  
-@@ -296,7 +351,7 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+@@ -128,7 +186,7 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
      }
  
      let sock = UdpSocket::from_std(sock)?;
@@ -289,10 +294,14 @@ index c63a188..6f8804b 100644
      Ok(sock)
  }
  
-@@ -329,4 +384,31 @@ mod tests {
-         assert_eq!("a.b:443".to_string().host_port(), ("a.b".into(), 443));
-         assert_eq!("[::1]:80".to_string().host_port(), ("::1".into(), 80));
-     }
+@@ -139,3 +197,35 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+     sock.set_nonblocking(true)?;
+     UdpSocket::from_std(sock)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
 +
 +    #[test]
 +    fn fake_ips() {
@@ -320,7 +329,7 @@ index c63a188..6f8804b 100644
 +        assert_eq!((tcp_mark_for(real), tcp_mark_for(fake)), (0x80012, 0x80012));
 +        set_socket_mark(0);
 +    }
- }
++}
 -- 
 2.43.0
 

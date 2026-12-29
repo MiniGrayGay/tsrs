@@ -1,8 +1,8 @@
-From a3ffaa1d743dbb71b9f298b8608cabdd71df71c1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tsrs-proto <tsrs-proto@localhost>
-Date: Sun, 6 Dec 2026 10:12:25 +0800
-Subject: [PATCH 6/8] Android/old-kernel support: built-in DNS resolver,
- /dev/tun, busybox ip, throw-route fallback
+Date: Fri, 25 Dec 2026 15:30:55 +0800
+Subject: [PATCH] Android/old-kernel support: built-in DNS resolver, /dev/tun,
+ busybox ip, throw-route fallback
 
 - ts_util::sockmark: resolve() with optional built-in A-record DNS client (set_dns_servers); all
   control/DERP/STUN name lookups go through it; SO_MARK failure is non-fatal
@@ -14,69 +14,17 @@ Subject: [PATCH 6/8] Android/old-kernel support: built-in DNS resolver,
 
 Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
 ---
- crates/ts_runtime/src/path_discoverer.rs |  23 ++-
- crates/ts_runtime/src/stunner.rs         |   4 +-
- crates/tsrsd/src/main.rs                 | 145 ++++++++++++++--
- crates/tsrsd/src/tun.rs                  |  18 +-
- crates/utils/ts_util/src/sockmark.rs     | 201 ++++++++++++++++++++++-
- 5 files changed, 358 insertions(+), 33 deletions(-)
+ crates/ts_runtime/src/stunner.rs     |   4 +-
+ crates/tsrsd/src/main.rs             | 145 +++++++++++++++++--
+ crates/tsrsd/src/tun.rs              |  18 ++-
+ crates/utils/ts_util/src/sockmark.rs | 201 ++++++++++++++++++++++++++-
+ 4 files changed, 342 insertions(+), 26 deletions(-)
 
-diff --git a/crates/ts_runtime/src/path_discoverer.rs b/crates/ts_runtime/src/path_discoverer.rs
-index 1014e37..45c2097 100644
---- a/crates/ts_runtime/src/path_discoverer.rs
-+++ b/crates/ts_runtime/src/path_discoverer.rs
-@@ -372,6 +372,10 @@ impl PeerPd {
-         self.tx_lookup.clear();
-         self.previous_probe_latencies.clear();
- 
-+        // Whether a probe round was actually in flight. Rounds can be skipped (idle keepalive
-+        // mode only pings the current path), and "no results" must not be read as "path dead".
-+        let had_round = !self.current_probes.is_empty();
-+
-         for (ep, state) in self.current_probes.drain() {
-             let ProbeState::Success { latency, transport } = state else {
-                 tracing::trace!(?ep, "probe did not succeed before next start_probe");
-@@ -386,12 +390,14 @@ impl PeerPd {
-         // Publish the best path of the round that just ended -- including `None` when nothing
-         // answered, so traffic falls back to DERP instead of black-holing on a dead direct path
-         // (previously only an empty -> non-empty transition was ever published).
--        let best = self
--            .previous_probe_latencies
--            .iter()
--            .min_by_key(|&(_, dur)| dur)
--            .map(|((transport, ep), _latency)| (*transport, ep.clone()));
--        self.publish_best(best).await;
-+        if had_round {
-+            let best = self
-+                .previous_probe_latencies
-+                .iter()
-+                .min_by_key(|&(_, dur)| dur)
-+                .map(|((transport, ep), _latency)| (*transport, ep.clone()));
-+            self.publish_best(best).await;
-+        }
- 
-         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
-         // already filtered at reception-time by Endpoint::is_disco_coordinator.
-@@ -795,10 +801,13 @@ impl Message<IncomingDiscoMsg> for PeerPd {
- 
-         tracing::trace!("got pong");
- 
--        if let Some((tx, _, _)) = &self.keepalive_inflight
-+        if let Some((tx, ep, sent)) = &self.keepalive_inflight
-             && *tx == pong.tx_id
-         {
-             self.keepalive_ok = true;
-+            // Keep a latency for the kept-alive path so the next full round compares fairly.
-+            self.previous_probe_latencies
-+                .insert((msg.transport, ep.clone()), Instant::now() - *sent);
-             tracing::trace!(peer_id = %self.peer_id, "keepalive pong");
-             return;
-         }
 diff --git a/crates/ts_runtime/src/stunner.rs b/crates/ts_runtime/src/stunner.rs
-index 3bb0aba..433d938 100644
+index 511a89c..d45a108 100644
 --- a/crates/ts_runtime/src/stunner.rs
 +++ b/crates/ts_runtime/src/stunner.rs
-@@ -157,10 +157,10 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
+@@ -261,10 +261,10 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
  
          // Loop over these servers separately since we can't hold a kv store iterator over an await point.
          for host in use_dns {
@@ -90,10 +38,10 @@ index 3bb0aba..433d938 100644
              let Some(addr) = addr else {
                  continue;
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index c4d46a0..f459528 100644
+index da9a983..f959daf 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -34,6 +34,10 @@ usage: tsrsd --state FILE [options]
+@@ -39,6 +39,10 @@ usage: tsrsd --state FILE [options]
    --advertise-routes CIDRS  comma-separated subnets to advertise
    --accept-routes           install kernel routes for subnets advertised by peers
    --route-poll SECS         how often to resync peer routes (default: 5)
@@ -101,30 +49,30 @@ index c4d46a0..f459528 100644
 +                            without /etc/resolv.conf, net.dns1/net.dns2 are used automatically)
 +  --ip-cmd PATH             iproute2/busybox `ip` binary to use (default: ip from PATH)
 +  --resolve HOST            resolve HOST with the configured DNS and exit (diagnostics)
+   --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
    --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
-   --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
-                             marked packets bypass tailnet routes (prevents routing loops)
-@@ -56,6 +60,9 @@ struct Args {
+   --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
+@@ -66,6 +70,9 @@ struct Args {
      table: String,
      fwmark: u32,
      keepalive: bool,
 +    dns: Vec<IpAddr>,
 +    ip_cmd: String,
 +    resolve: Option<String>,
+     threads: usize,
+     port: u16,
  }
- 
- fn parse_args() -> Result<Args, String> {
-@@ -73,6 +80,9 @@ fn parse_args() -> Result<Args, String> {
+@@ -87,6 +94,9 @@ fn parse_args() -> Result<Args, String> {
          table: "52".into(),
          fwmark: 0x80000,
          keepalive: true,
 +        dns: vec![],
 +        ip_cmd: "ip".into(),
 +        resolve: None,
+         threads: 1,
+         port: 41641,
      };
- 
-     while let Some(flag) = it.next() {
-@@ -104,6 +114,13 @@ fn parse_args() -> Result<Args, String> {
+@@ -122,6 +132,13 @@ fn parse_args() -> Result<Args, String> {
                  a.table = t;
              }
              "--no-keepalive" => a.keepalive = false,
@@ -135,10 +83,10 @@ index c4d46a0..f459528 100644
 +            }
 +            "--ip-cmd" => a.ip_cmd = val("--ip-cmd")?,
 +            "--resolve" => a.resolve = Some(val("--resolve")?),
+             "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
+             "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
              "--fwmark" => {
-                 let v = val("--fwmark")?;
-                 a.fwmark = match v.strip_prefix("0x") {
-@@ -117,15 +134,21 @@ fn parse_args() -> Result<Args, String> {
+@@ -137,15 +154,21 @@ fn parse_args() -> Result<Args, String> {
          }
      }
  
@@ -162,7 +110,7 @@ index c4d46a0..f459528 100644
          Ok(o) if o.status.success() => true,
          Ok(o) => {
              tracing::warn!(cmd = ?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "ip failed");
-@@ -140,10 +163,15 @@ fn ip(args: &[&str]) -> bool {
+@@ -160,10 +183,15 @@ fn ip(args: &[&str]) -> bool {
  
  /// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
  /// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
@@ -180,7 +128,7 @@ index c4d46a0..f459528 100644
      let op = if add { "add" } else { "del" };
      let mark = format!("{fwmark:#x}/0xff0000");
      for fam in ["-4", "-6"] {
-@@ -154,17 +182,83 @@ fn rules(add: bool, table: &str, fwmark: u32) {
+@@ -174,17 +202,83 @@ fn rules(add: bool, table: &str, fwmark: u32) {
              }
          }
          if fwmark != 0 {
@@ -268,7 +216,7 @@ index c4d46a0..f459528 100644
          .args(args)
          .output()
          .map(|o| o.status.success())
-@@ -207,6 +301,19 @@ async fn main() {
+@@ -243,6 +337,19 @@ fn main() {
  
  async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      ts_util::sockmark::set_socket_mark(args.fwmark);
@@ -285,10 +233,10 @@ index c4d46a0..f459528 100644
 +        }
 +        return Ok(());
 +    }
-     let mut config = Config::default_with_key_file(&args.state).await?;
-     if let Some(u) = &args.control_url {
-         config.control_server_url = u.clone();
-@@ -238,10 +345,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     // A new identity (no state yet) isn't registered until its login completes.
+     if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
+         status::mark_registered(&args.state, None);
+@@ -329,10 +436,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      let mtu = args.mtu.to_string();
  
      ip(&["link", "set", "dev", &ifname, "mtu", &mtu, "up"]);
@@ -303,7 +251,7 @@ index c4d46a0..f459528 100644
      ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
      ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
  
-@@ -284,8 +392,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -375,8 +483,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          tracing::error!("raw packet stream ended");
      });
  
@@ -315,8 +263,8 @@ index c4d46a0..f459528 100644
          let dev = dev.clone();
          let ifname = ifname.clone();
          let own = args.advertise.clone();
-@@ -293,7 +402,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-         let table = table.clone();
+@@ -385,7 +494,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         let reporter = reporter.clone();
          Some(tokio::spawn(async move {
              let mut installed: BTreeSet<IpNet> = BTreeSet::new();
 +            let mut throws: BTreeSet<IpNet> = BTreeSet::new();
@@ -331,7 +279,7 @@ index c4d46a0..f459528 100644
                  match dev.peer_subnet_routes().await {
                      Ok(list) => {
                          let want: BTreeSet<IpNet> = list
-@@ -352,7 +469,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -634,7 +751,7 @@ async fn watch_auth(dev: Arc<Device>, rep: Reporter, advertise: Vec<IpNet>, stat
  
  /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
  fn local_subnets() -> Vec<IpNet> {
@@ -370,14 +318,14 @@ index 919911c..90116b7 100644
          let mut req = IfReq {
              name: [0; libc::IFNAMSIZ],
 diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
-index 0e1eefe..dfc00d9 100644
+index 948a85f..c63a188 100644
 --- a/crates/utils/ts_util/src/sockmark.rs
 +++ b/crates/utils/ts_util/src/sockmark.rs
 @@ -7,7 +7,16 @@
  //! send marked packets to the main table; [`set_socket_mark`] enables the same here.
  
  use core::sync::atomic::{AtomicU32, Ordering};
--use std::io;
+-use std::{io, net::SocketAddr};
 +use std::{
 +    borrow::ToOwned,
 +    format,
@@ -458,7 +406,7 @@ index 0e1eefe..dfc00d9 100644
          let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
          apply(&sock)?;
          match sock.connect(addr).await {
-@@ -63,9 +116,147 @@ pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
+@@ -63,6 +116,121 @@ pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
      }))
  }
  
@@ -580,8 +528,9 @@ index 0e1eefe..dfc00d9 100644
  /// Like [`UdpSocket::bind`], but marks the socket.
  pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
      let sock = UdpSocket::bind(addr).await?;
-     apply(&sock)?;
-     Ok(sock)
+@@ -139,3 +307,26 @@ pub fn udp_bind_v6only(addr: SocketAddr) -> io::Result<UdpSocket> {
+     sock.set_nonblocking(true)?;
+     UdpSocket::from_std(sock)
  }
 +
 +#[cfg(test)]
@@ -607,5 +556,5 @@ index 0e1eefe..dfc00d9 100644
 +    }
 +}
 -- 
-2.56.1
+2.43.0
 

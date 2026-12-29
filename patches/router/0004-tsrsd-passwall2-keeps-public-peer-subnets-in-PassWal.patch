@@ -1,4 +1,4 @@
-From 2fbff1a3d265b6dc82d51f6f16838ae664749bf5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Mon, 28 Dec 2026 17:04:00 +0000
 Subject: [PATCH] tsrsd: --passwall2 keeps public peer subnets in PassWall2's
@@ -18,7 +18,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  create mode 100644 crates/tsrsd/src/passwall2.rs
 
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index e690032..ae3ee6c 100644
+index 26908b3..2ed202e 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
 @@ -7,6 +7,7 @@
@@ -36,9 +36,9 @@ index e690032..ae3ee6c 100644
 +  --passwall2               keep peer subnets with public addresses in PassWall2's direct lists
 +                            (nftables), so it doesn't proxy them; private ones already are
    --route-poll SECS         how often to resync peer routes (default: 5)
-   --dns IP[,IP]             DNS servers for control/DERP names (default: system resolver; on Android,
-                             without /etc/resolv.conf, net.dns1/net.dns2 are used automatically)
-@@ -70,6 +73,7 @@ struct Args {
+   --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
+   --queue-limit KB          memory limit for each packet queue (default: 1024, 0 = unlimited)
+@@ -67,6 +70,7 @@ struct Args {
      mtu: u32,
      advertise: Vec<IpNet>,
      accept_routes: bool,
@@ -46,7 +46,7 @@ index e690032..ae3ee6c 100644
      route_poll: u64,
      table: String,
      fwmark: u32,
-@@ -95,6 +99,7 @@ fn parse_args() -> Result<Args, String> {
+@@ -90,6 +94,7 @@ fn parse_args() -> Result<Args, String> {
          mtu: 1280,
          advertise: vec![],
          accept_routes: false,
@@ -54,7 +54,7 @@ index e690032..ae3ee6c 100644
          route_poll: 5,
          table: "52".into(),
          fwmark: 0x80000,
-@@ -127,6 +132,7 @@ fn parse_args() -> Result<Args, String> {
+@@ -120,6 +125,7 @@ fn parse_args() -> Result<Args, String> {
                  }
              }
              "--accept-routes" => a.accept_routes = true,
@@ -62,15 +62,15 @@ index e690032..ae3ee6c 100644
              "--route-poll" => {
                  a.route_poll = val("--route-poll")?.parse().map_err(|e| format!("--route-poll: {e}"))?
              }
-@@ -510,6 +516,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-     // Peer subnet routes -> kernel (and throw routes for local subnets on old kernels).
-     let routes = if args.accept_routes || need_throw {
-         let accept_routes = args.accept_routes;
+@@ -408,6 +414,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+ 
+     // Peer subnet routes -> kernel.
+     let routes = if args.accept_routes {
 +        let mut direct = args.passwall2.then(passwall2::DirectLists::default);
          let dev = dev.clone();
          let ifname = ifname.clone();
          let own = args.advertise.clone();
-@@ -553,6 +560,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -443,6 +450,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                              ip(&[family(r), "route", "del", &r.to_string(), "dev", &ifname, "table", &table]);
                          }
                          installed = want;

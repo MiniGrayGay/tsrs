@@ -1,8 +1,8 @@
-From 2983515e1af9dbb911ee01ac370ad43c610a3fd0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Mon, 14 Dec 2026 06:10:38 +0000
-Subject: [PATCH] tsrsd: registered marker, "disconnected" state, heartbeat
- in every state
+Subject: [PATCH] tsrsd: registered marker, "disconnected" state, heartbeat in
+ every state
 
 Registered marker: front ends couldn't tell a logged-in node from one whose login never
 completed (wrong key, browser login not finished) once tsrsd was stopped, because the state file
@@ -25,13 +25,13 @@ shutdown no write can bring the file back.
  2 files changed, 142 insertions(+), 10 deletions(-)
 
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index 773bf47..f959daf 100644
+index 07baca8..da9a983 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -350,6 +350,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-         }
-         return Ok(());
-     }
+@@ -243,6 +243,10 @@ fn main() {
+ 
+ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ts_util::sockmark::set_socket_mark(args.fwmark);
 +    // A new identity (no state yet) isn't registered until its login completes.
 +    if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
 +        status::mark_registered(&args.state, None);
@@ -39,7 +39,7 @@ index 773bf47..f959daf 100644
      let mut config = Config::default_with_key_file(&args.state).await?;
      if let Some(u) = &args.control_url {
          config.control_server_url = u.clone();
-@@ -383,9 +387,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -276,9 +280,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
              pid: std::process::id(),
              control_url: config.control_server_url.to_string(),
              advertised: args.advertise.iter().map(ToString::to_string).collect(),
@@ -60,7 +60,7 @@ index 773bf47..f959daf 100644
  
      // Handle SIGTERM/SIGINT from the start: logging in can take long (control unreachable,
      // waiting for the browser login, key rejected), and a stop meanwhile must still clean up
-@@ -398,6 +413,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -291,6 +306,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          _ = int.recv() => { tracing::info!("SIGINT"); None }
      };
      let Some((dev, v4, v6, me)) = login else {
@@ -68,7 +68,7 @@ index 773bf47..f959daf 100644
          reporter.remove();
          return Ok(());
      };
-@@ -411,7 +427,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -304,7 +320,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          if let Some(me) = &me {
              apply_self(s, me, &args.advertise);
          }
@@ -78,7 +78,7 @@ index 773bf47..f959daf 100644
  
      let tun = Arc::new(tun::Tun::open(&args.tun)?);
      let ifname = tun.name().to_owned();
-@@ -528,6 +546,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -411,6 +429,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          dev.clone(),
          reporter.clone(),
          args.advertise.clone(),
@@ -86,7 +86,7 @@ index 773bf47..f959daf 100644
      ));
  
      tokio::select! {
-@@ -538,6 +557,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -421,6 +440,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      }
  
      watch.abort();
@@ -94,7 +94,7 @@ index 773bf47..f959daf 100644
      reporter.remove();
      if let Some(r) = routes {
          r.abort();
-@@ -585,6 +605,7 @@ async fn log_in(
+@@ -468,6 +488,7 @@ async fn log_in(
                      s.state = State::NeedsLogin;
                      s.login_url = Some(url.to_string());
                  });
@@ -102,7 +102,7 @@ index 773bf47..f959daf 100644
                  tokio::time::sleep(Duration::from_secs(5)).await;
              }
              Err(tailscale::Error::AuthKeyRejected) => {
-@@ -597,6 +618,7 @@ async fn log_in(
+@@ -480,6 +501,7 @@ async fn log_in(
                      s.login_url = None;
                      s.error = Some(KEY_REJECTED.into());
                  });
@@ -110,7 +110,7 @@ index 773bf47..f959daf 100644
                  // The caller ends this on SIGTERM/SIGINT.
                  std::future::pending::<()>().await;
              }
-@@ -639,13 +661,46 @@ fn apply_self(s: &mut Status, me: &NodeInfo, advertise: &[IpNet]) {
+@@ -522,13 +544,46 @@ fn apply_self(s: &mut Status, me: &NodeInfo, advertise: &[IpNet]) {
          .collect();
  }
  
@@ -161,7 +161,7 @@ index 773bf47..f959daf 100644
          if let Ok(Ok(me)) = tokio::time::timeout(t, dev.self_node()).await {
              rep.update(|s| apply_self(s, &me, &advertise));
          }
-@@ -684,7 +739,13 @@ async fn watch_auth(dev: Arc<Device>, rep: Reporter, advertise: Vec<IpNet>) {
+@@ -567,7 +622,13 @@ async fn watch_auth(dev: Arc<Device>, rep: Reporter, advertise: Vec<IpNet>) {
              tracing::info!("node key valid again");
              rep.update(|s| s.state = State::Running);
          }

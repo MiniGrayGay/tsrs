@@ -1,7 +1,7 @@
-From 78c939c16bb6e5eeaa6f2bceb8fe60db4c6ae3f5 Mon Sep 17 00:00:00 2001
+From 5684f79238c1dd806332476e72a0a04b8fba446f Mon Sep 17 00:00:00 2001
 From: tsrs-proto <tsrs-proto@localhost>
 Date: Sat, 12 Dec 2026 18:57:08 +0000
-Subject: [PATCH 10/12] direct: fixed UDP port shared by IPv4/IPv6 (tsrsd
+Subject: [PATCH 09/14] direct: fixed UDP port shared by IPv4/IPv6 (tsrsd
  --port, default 41641)
 
 Like tailscaled's magicsock: bind udp4 and udp6 to the same configured port
@@ -15,10 +15,10 @@ New config: tailscale::Config::udp_port / ts_runtime::Config::udp_port
  crates/ts_runtime/src/direct.rs      | 32 ++++++++++---
  crates/ts_runtime/src/lib.rs         |  5 +-
  crates/tsrsd/src/main.rs             |  6 +++
- crates/utils/ts_util/src/sockmark.rs | 70 ++++++++++++++++++++++++++++
+ crates/utils/ts_util/src/sockmark.rs | 72 +++++++++++++++++++++++++++-
  src/config/mod.rs                    |  5 ++
  src/lib.rs                           |  1 +
- 6 files changed, 111 insertions(+), 8 deletions(-)
+ 6 files changed, 112 insertions(+), 9 deletions(-)
 
 diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
 index 684c66d..44429d8 100644
@@ -106,11 +106,11 @@ index cb91385..061e547 100644
              .await;
  
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index 990b188..5022db9 100644
+index 544eff9..172a8cc 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -40,6 +40,8 @@ usage: tsrsd --state FILE [options]
-   --resolve HOST            resolve HOST with the configured DNS and exit (diagnostics)
+@@ -36,6 +36,8 @@ usage: tsrsd --state FILE [options]
+   --route-poll SECS         how often to resync peer routes (default: 5)
    --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
    --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
 +  --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
@@ -118,31 +118,31 @@ index 990b188..5022db9 100644
    --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
                              marked packets bypass tailnet routes (prevents routing loops)
    --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
-@@ -65,6 +67,7 @@ struct Args {
-     ip_cmd: String,
-     resolve: Option<String>,
+@@ -58,6 +60,7 @@ struct Args {
+     fwmark: u32,
+     keepalive: bool,
      threads: usize,
 +    port: u16,
  }
  
  fn parse_args() -> Result<Args, String> {
-@@ -86,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
-         ip_cmd: "ip".into(),
-         resolve: None,
+@@ -76,6 +79,7 @@ fn parse_args() -> Result<Args, String> {
+         fwmark: 0x80000,
+         keepalive: true,
          threads: 1,
 +        port: 41641,
      };
  
      while let Some(flag) = it.next() {
-@@ -124,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
+@@ -107,6 +111,7 @@ fn parse_args() -> Result<Args, String> {
+                 a.table = t;
              }
-             "--ip-cmd" => a.ip_cmd = val("--ip-cmd")?,
-             "--resolve" => a.resolve = Some(val("--resolve")?),
+             "--no-keepalive" => a.keepalive = false,
 +            "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
              "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
              "--fwmark" => {
                  let v = val("--fwmark")?;
-@@ -349,6 +354,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -242,6 +247,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      config.advertise_routes = args.advertise.clone();
      config.raw_packets = true;
      config.keepalive_subnet_routers = args.keepalive;
@@ -151,13 +151,23 @@ index 990b188..5022db9 100644
      let dev = Arc::new(Device::new(&config, args.auth_key.clone()).await?);
  
 diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
-index dfc00d9..c63a188 100644
+index 0e1eefe..948a85f 100644
 --- a/crates/utils/ts_util/src/sockmark.rs
 +++ b/crates/utils/ts_util/src/sockmark.rs
-@@ -238,6 +238,76 @@ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
+@@ -7,7 +7,7 @@
+ //! send marked packets to the main table; [`set_socket_mark`] enables the same here.
+ 
+ use core::sync::atomic::{AtomicU32, Ordering};
+-use std::io;
++use std::{io, net::SocketAddr};
+ 
+ use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, UdpSocket, lookup_host};
+ 
+@@ -69,3 +69,73 @@ pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
+     apply(&sock)?;
      Ok(sock)
  }
- 
++
 +/// Like [`udp_bind`], but an IPv6 address gets an IPv6-only socket (`IPV6_V6ONLY`), so an IPv4
 +/// socket can share the same port number (as tailscaled's udp4/udp6 sockets do).
 +#[cfg(target_os = "linux")]
@@ -227,10 +237,6 @@ index dfc00d9..c63a188 100644
 +    sock.set_nonblocking(true)?;
 +    UdpSocket::from_std(sock)
 +}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
 diff --git a/src/config/mod.rs b/src/config/mod.rs
 index 3d5e053..ec4c4c7 100644
 --- a/src/config/mod.rs
@@ -267,5 +273,5 @@ index 051db11..a967e03 100644
  
          rt.wait_for_startup_result()
 -- 
-2.43.0
+2.56.1
 
