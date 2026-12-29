@@ -1,8 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: tsrs-proto <tsrs-proto@localhost>
-Date: Fri, 25 Dec 2026 15:30:55 +0800
+From: tsrsd <tsrsd@localhost>
+Date: Tue, 29 Dec 2026 05:17:49 +0000
 Subject: [PATCH] Android/old-kernel support: built-in DNS resolver, /dev/tun,
  busybox ip, throw-route fallback
+
+For the i.MX6 head unit (Android 4.4, kernel 3.0). (The former patch 0006 without its path-probe
+fix, which is in "p2p: keep direct paths up".)
 
 - ts_util::sockmark: resolve() with optional built-in A-record DNS client (set_dns_servers); all
   control/DERP/STUN name lookups go through it; SO_MARK failure is non-fatal
@@ -13,6 +16,7 @@ Subject: [PATCH] Android/old-kernel support: built-in DNS resolver, /dev/tun,
 - tun: fall back to /dev/tun (Android)
 
 Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  crates/ts_runtime/src/stunner.rs     |   4 +-
  crates/tsrsd/src/main.rs             | 145 +++++++++++++++++--

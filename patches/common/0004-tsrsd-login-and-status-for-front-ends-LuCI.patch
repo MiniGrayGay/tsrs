@@ -1,0 +1,739 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Tue, 29 Dec 2026 05:15:18 +0000
+Subject: [PATCH] tsrsd: login and status for front ends (LuCI)
+
+(Merges the former patches 0013-0016.)
+
+--status-file FILE: JSON status: state (connecting, needs_login, key_rejected, running,
+disconnected, expired), login link, last error, node name, tailnet, addresses, node key expiry,
+advertised/approved subnets, installed peer routes, started, control_seen. Removed on clean exit;
+no late write can bring it back. A separate task rewrites it at least every 30 s in every state
+(`updated`), so a front end can spot a stuck tsrsd.
+
+--auth-key-file FILE: one-off auth key; the file is deleted once the key was used, so the key never
+has to stay in the config or in the process environment.
+
+A rejected auth key no longer exits into a respawn loop: tsrsd stays up with state key_rejected so
+the reason is visible.
+
+Registered marker `<state>.registered` next to the state file: once tsrsd is stopped, front ends
+couldn't tell a logged-in node from one whose login never completed (wrong key, browser login not
+finished), because the state file exists either way. `pending` while the identity isn't logged in,
+a small JSON object (name, tailnet, address) once it is. A fresh identity starts as pending; a
+state file from an older tsrsd keeps no marker until it logs in.
+
+After the login, every 15 s: refresh self node info, mark the node key as expired once its expiry
+passes (and running again if extended), and pick up a new login link if the runtime has to register
+again.
+
+Disconnected: a control server that stops answering (network cut, server down) often leaves the
+long-poll connection looking open, so nothing errors. Control sends keep-alives about once a
+minute: the control runner records the last map response (Device::control_last_seen()), and after
+150 s of silence, or 60 s with no connection at all, the state is `disconnected` (existing
+connections keep working) until control answers again.
+
+SIGTERM/SIGINT are handled from the start of run() and race the whole login phase. Before, stopping
+tsrsd while it was connecting, waiting for the browser login or holding a rejected key killed it
+with the default signal action and left the status file of a dead process behind.
+
+The "not authorized; visit the URL" warning is logged once and when the link changes, not every 5 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Cargo.lock                              |   2 +
+ crates/ts_runtime/src/control_runner.rs |  16 +-
+ crates/ts_runtime/src/lib.rs            |   1 +
+ crates/tsrsd/Cargo.toml                 |   2 +
+ crates/tsrsd/src/main.rs                | 278 ++++++++++++++++++++++--
+ crates/tsrsd/src/status.rs              | 194 +++++++++++++++++
+ src/lib.rs                              |  11 +
+ 7 files changed, 489 insertions(+), 15 deletions(-)
+ create mode 100644 crates/tsrsd/src/status.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 22d6c89..f459b25 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6708,6 +6708,8 @@ version = "0.8.0"
+ dependencies = [
+  "ipnet",
+  "libc",
++ "serde",
++ "serde_json",
+  "tailscale",
+  "tokio",
+  "tracing",
+diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
+index 6e88e7f..5ec7541 100644
+--- a/crates/ts_runtime/src/control_runner.rs
++++ b/crates/ts_runtime/src/control_runner.rs
+@@ -33,6 +33,9 @@ pub struct ControlRunner {
+ 
+     self_node: Option<Node>,
+     pending_node_requests: Vec<PendingNodeRequest>,
++
++    /// When the last map response (keep-alives included) arrived on this connection.
++    last_update: Option<std::time::Instant>,
+ }
+ 
+ /// The response to [`AuthUrl`]: what the state of control server auth is.
+@@ -216,6 +219,7 @@ impl kameo::Actor for ControlRunner {
+             endpoints: Default::default(),
+             self_node: None,
+             pending_node_requests: Default::default(),
++            last_update: None,
+         })
+     }
+ }
+@@ -303,6 +307,13 @@ impl ControlRunner {
+             RegState::AuthKeyRejected => ctx.reply(AuthResponse::KeyRejected),
+         }
+     }
++
++    /// How long ago control last sent a map response (it sends keep-alives about once a
++    /// minute); `None` if none arrived yet on this connection.
++    #[message]
++    pub fn last_map_update(&mut self) -> Option<core::time::Duration> {
++        self.last_update.map(|t| t.elapsed())
++    }
+ }
+ 
+ impl ControlRunner {
+@@ -462,7 +473,10 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+                 return;
+             }
+ 
+-            StreamMessage::Next(msg) => msg,
++            StreamMessage::Next(msg) => {
++                self.last_update = Some(std::time::Instant::now());
++                msg
++            }
+ 
+             StreamMessage::Finished(_) => {
+                 tracing::error!("state update stream terminated");
+diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
+index 061e547..29a6007 100644
+--- a/crates/ts_runtime/src/lib.rs
++++ b/crates/ts_runtime/src/lib.rs
+@@ -271,6 +271,7 @@ forward!(
+     control_runner::Ipv6,
+     control_runner::SelfNode,
+     control_runner::AuthUrl,
++    control_runner::LastMapUpdate,
+ );
+ forward!(
+     PeerTracker,
+diff --git a/crates/tsrsd/Cargo.toml b/crates/tsrsd/Cargo.toml
+index bc55cec..921fc27 100644
+--- a/crates/tsrsd/Cargo.toml
++++ b/crates/tsrsd/Cargo.toml
+@@ -14,4 +14,6 @@ ts_util = { workspace = true, features = ["net"] }
+ libc = "0.2"
+ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time", "signal"] }
+ tracing.workspace = true
++serde.workspace = true
++serde_json.workspace = true
+ tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
+index 172a8cc..da9a983 100644
+--- a/crates/tsrsd/src/main.rs
++++ b/crates/tsrsd/src/main.rs
+@@ -7,6 +7,7 @@
+ //!
+ //! The kernel does forwarding, NAT and firewalling; enable `net.ipv4.ip_forward` yourself.
+ 
++mod status;
+ mod tun;
+ 
+ use std::{
+@@ -19,7 +20,8 @@ use std::{
+ };
+ 
+ use ipnet::IpNet;
+-use tailscale::{AuthState, Config, Device};
++use status::{Reporter, State, Status};
++use tailscale::{AuthState, Config, Device, NodeInfo};
+ use tokio::signal::unix::{SignalKind, signal};
+ 
+ const USAGE: &str = "\
+@@ -28,6 +30,9 @@ usage: tsrsd --state FILE [options]
+   --state FILE              key/state file (created if missing)
+   --control-url URL         control server (default: Tailscale SaaS)
+   --auth-key KEY            auth key (or env TS_AUTH_KEY)
++  --auth-key-file FILE      read a one-off auth key from FILE (if no key is given otherwise);
++                            FILE is deleted once the key was used (accepted or rejected)
++  --status-file FILE        keep a JSON status file there (for LuCI); removed on clean exit
+   --hostname NAME           requested hostname
+   --tun NAME                TUN interface name (default: tailscale0)
+   --mtu N                   TUN MTU (default: 1280)
+@@ -50,6 +55,8 @@ struct Args {
+     state: PathBuf,
+     control_url: Option<url::Url>,
+     auth_key: Option<String>,
++    auth_key_file: Option<PathBuf>,
++    status_file: Option<PathBuf>,
+     hostname: Option<String>,
+     tun: String,
+     mtu: u32,
+@@ -69,6 +76,8 @@ fn parse_args() -> Result<Args, String> {
+         state: PathBuf::new(),
+         control_url: None,
+         auth_key: std::env::var("TS_AUTH_KEY").ok().filter(|s| !s.is_empty()),
++        auth_key_file: None,
++        status_file: None,
+         hostname: None,
+         tun: "tailscale0".into(),
+         mtu: 1280,
+@@ -90,6 +99,8 @@ fn parse_args() -> Result<Args, String> {
+                 a.control_url = Some(val("--control-url")?.parse().map_err(|e| format!("--control-url: {e}"))?)
+             }
+             "--auth-key" => a.auth_key = Some(val("--auth-key")?),
++            "--auth-key-file" => a.auth_key_file = Some(val("--auth-key-file")?.into()),
++            "--status-file" => a.status_file = Some(val("--status-file")?.into()),
+             "--hostname" => a.hostname = Some(val("--hostname")?),
+             "--tun" => a.tun = val("--tun")?,
+             "--mtu" => a.mtu = val("--mtu")?.parse().map_err(|e| format!("--mtu: {e}"))?,
+@@ -232,6 +243,10 @@ fn main() {
+ 
+ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     ts_util::sockmark::set_socket_mark(args.fwmark);
++    // A new identity (no state yet) isn't registered until its login completes.
++    if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
++        status::mark_registered(&args.state, None);
++    }
+     let mut config = Config::default_with_key_file(&args.state).await?;
+     if let Some(u) = &args.control_url {
+         config.control_server_url = u.clone();
+@@ -249,21 +264,65 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     config.keepalive_subnet_routers = args.keepalive;
+     config.udp_port = args.port;
+ 
+-    let dev = Arc::new(Device::new(&config, args.auth_key.clone()).await?);
++    // A one-off key handed over by a front end (LuCI) in a file, so it never sits in the config.
++    let mut auth_key = args.auth_key.clone();
++    if auth_key.is_none()
++        && let Some(p) = &args.auth_key_file
++        && let Ok(k) = std::fs::read_to_string(p)
++        && !k.trim().is_empty()
++    {
++        auth_key = Some(k.trim().to_owned());
++    }
+ 
+-    loop {
+-        match dev.is_authorized().await? {
+-            AuthState::Authorized => break,
+-            AuthState::NotAuthorized(url) => {
+-                tracing::warn!(%url, "node not authorized; visit the URL to log in");
+-                tokio::time::sleep(Duration::from_secs(5)).await;
++    let reporter = Reporter::new(
++        args.status_file.clone(),
++        Status {
++            pid: std::process::id(),
++            control_url: config.control_server_url.to_string(),
++            advertised: args.advertise.iter().map(ToString::to_string).collect(),
++            started: status::now(),
++            ..Default::default()
++        },
++    );
++    // Heartbeat in every state (also while waiting for the login or holding a rejected key).
++    let beat = {
++        let r = reporter.clone();
++        tokio::spawn(async move {
++            loop {
++                tokio::time::sleep(Duration::from_secs(10)).await;
++                r.heartbeat();
+             }
+-        }
+-    }
++        })
++    };
+ 
+-    let v4 = dev.ipv4_addr().await?;
+-    let v6 = dev.ipv6_addr().await?;
++    // Handle SIGTERM/SIGINT from the start: logging in can take long (control unreachable,
++    // waiting for the browser login, key rejected), and a stop meanwhile must still clean up
++    // (status file) instead of killing the process with the default signal action.
++    let mut term = signal(SignalKind::terminate())?;
++    let mut int = signal(SignalKind::interrupt())?;
++    let login = tokio::select! {
++        r = log_in(&config, auth_key, &args, &reporter) => Some(r?),
++        _ = term.recv() => { tracing::info!("SIGTERM"); None }
++        _ = int.recv() => { tracing::info!("SIGINT"); None }
++    };
++    let Some((dev, v4, v6, me)) = login else {
++        beat.abort();
++        reporter.remove();
++        return Ok(());
++    };
+     tracing::info!(%v4, %v6, advertise = ?args.advertise, "authorized");
++    reporter.update(|s| {
++        s.state = State::Running;
++        s.login_url = None;
++        s.error = None;
++        s.ipv4 = Some(v4.to_string());
++        s.ipv6 = Some(v6.to_string());
++        if let Some(me) = &me {
++            apply_self(s, me, &args.advertise);
++        }
++        s.control_seen = Some(status::now());
++    });
++    status::mark_registered(&args.state, Some(&reporter.get()));
+ 
+     let tun = Arc::new(tun::Tun::open(&args.tun)?);
+     let ifname = tun.name().to_owned();
+@@ -323,6 +382,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         let own = args.advertise.clone();
+         let poll = Duration::from_secs(args.route_poll.max(1));
+         let table = table.clone();
++        let reporter = reporter.clone();
+         Some(tokio::spawn(async move {
+             let mut installed: BTreeSet<IpNet> = BTreeSet::new();
+             loop {
+@@ -352,6 +412,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+                             ip(&[family(r), "route", "del", &r.to_string(), "dev", &ifname, "table", &table]);
+                         }
+                         installed = want;
++                        reporter.update(|s| {
++                            s.peer_routes = installed.iter().map(ToString::to_string).collect()
++                        });
+                     }
+                     Err(e) => tracing::warn!(error = %e, "querying peer routes"),
+                 }
+@@ -362,8 +425,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         None
+     };
+ 
+-    let mut term = signal(SignalKind::terminate())?;
+-    let mut int = signal(SignalKind::interrupt())?;
++    let watch = tokio::spawn(watch_auth(
++        dev.clone(),
++        reporter.clone(),
++        args.advertise.clone(),
++        args.state.clone(),
++    ));
++
+     tokio::select! {
+         _ = term.recv() => tracing::info!("SIGTERM"),
+         _ = int.recv() => tracing::info!("SIGINT"),
+@@ -371,6 +439,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         _ = down => tracing::error!("tun writer stopped"),
+     }
+ 
++    watch.abort();
++    beat.abort();
++    reporter.remove();
+     if let Some(r) = routes {
+         r.abort();
+     }
+@@ -382,6 +453,185 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+     Ok(())
+ }
+ 
++const KEY_REJECTED: &str = "auth key rejected by the control server (invalid, expired, or a one-off key that was already used)";
++
++type LoggedIn = (Arc<Device>, std::net::Ipv4Addr, std::net::Ipv6Addr, Option<NodeInfo>);
++
++/// Start the device and wait until it is logged in. If the auth key is rejected this never
++/// returns: tsrsd stays up with the reason in the status file until it is stopped, instead of
++/// exiting into a respawn loop.
++async fn log_in(
++    config: &Config,
++    auth_key: Option<String>,
++    args: &Args,
++    reporter: &Reporter,
++) -> Result<LoggedIn, Box<dyn std::error::Error>> {
++    let dev = match Device::new(config, auth_key).await {
++        Ok(d) => Arc::new(d),
++        Err(e) => {
++            reporter.update(|s| s.error = Some(format!("starting: {e}")));
++            return Err(e.into());
++        }
++    };
++
++    let mut shown_url = None;
++    loop {
++        match dev.is_authorized().await {
++            Ok(AuthState::Authorized) => break,
++            Ok(AuthState::NotAuthorized(url)) => {
++                // Polled every 5 s: log the link once (and again only when it changes).
++                if shown_url.as_ref() != Some(&url) {
++                    tracing::warn!(%url, "node not authorized; visit the URL to log in");
++                    shown_url = Some(url.clone());
++                }
++                reporter.update(|s| {
++                    s.state = State::NeedsLogin;
++                    s.login_url = Some(url.to_string());
++                });
++                status::mark_registered(&args.state, None);
++                tokio::time::sleep(Duration::from_secs(5)).await;
++            }
++            Err(tailscale::Error::AuthKeyRejected) => {
++                tracing::error!(
++                    "auth key rejected by the control server; log in with a new key or a login link"
++                );
++                remove_key_file(args);
++                reporter.update(|s| {
++                    s.state = State::KeyRejected;
++                    s.login_url = None;
++                    s.error = Some(KEY_REJECTED.into());
++                });
++                status::mark_registered(&args.state, None);
++                // The caller ends this on SIGTERM/SIGINT.
++                std::future::pending::<()>().await;
++            }
++            Err(e) => {
++                reporter.update(|s| s.error = Some(format!("login: {e}")));
++                return Err(e.into());
++            }
++        }
++    }
++    remove_key_file(args);
++
++    let v4 = dev.ipv4_addr().await?;
++    let v6 = dev.ipv6_addr().await?;
++    let me = dev.self_node().await.ok();
++    Ok((dev, v4, v6, me))
++}
++
++/// Delete the one-off key file: the key was used (accepted or rejected) and isn't needed again.
++fn remove_key_file(args: &Args) {
++    if let Some(p) = &args.auth_key_file
++        && std::fs::remove_file(p).is_ok()
++    {
++        tracing::info!(path = ?p, "removed one-off auth key file");
++    }
++}
++
++/// Copy what the control server says about this node into the status.
++fn apply_self(s: &mut Status, me: &NodeInfo, advertise: &[IpNet]) {
++    s.hostname = Some(me.hostname.clone()).filter(|h| !h.is_empty());
++    s.tailnet = me.tailnet.clone();
++    // Go's zero time (0001-01-01) means "key expiry disabled".
++    s.key_expiry = me
++        .node_key_expiry
++        .map(|t| t.timestamp())
++        .filter(|&t| t > 946_684_800);
++    s.approved = advertise
++        .iter()
++        .filter(|a| me.accepted_routes.iter().any(|r| r.trunc().contains(*a)))
++        .map(ToString::to_string)
++        .collect();
++}
++
++/// Control sends a keep-alive about once a minute; this long without anything means it is
++/// unreachable.
++const CONTROL_SILENT: Duration = Duration::from_secs(150);
++
++/// Keep watching the login after startup: refresh name/expiry/approved routes, notice an expired
++/// node key or an unreachable control server, and pick up a new login link if the runtime has to
++/// register again (node deleted or expired in the admin console).
++async fn watch_auth(dev: Arc<Device>, rep: Reporter, advertise: Vec<IpNet>, state: PathBuf) {
++    let t = Duration::from_secs(5);
++    // When the control connection went away without a "last seen" to go by (reconnecting).
++    let mut lost_since: Option<std::time::Instant> = None;
++    loop {
++        tokio::time::sleep(Duration::from_secs(15)).await;
++
++        // Is control still talking to us?
++        let unreachable = match tokio::time::timeout(t, dev.control_last_seen()).await {
++            Ok(Ok(Some(ago))) => {
++                lost_since = None;
++                let seen = status::now() - ago.as_secs() as i64;
++                rep.update(|s| s.control_seen = Some(seen));
++                ago > CONTROL_SILENT
++            }
++            // Reconnecting (nothing received yet), or the control actor is restarting.
++            _ => {
++                let since = *lost_since.get_or_insert_with(std::time::Instant::now);
++                since.elapsed() > Duration::from_secs(60)
++            }
++        };
++        let st = rep.get();
++        if unreachable && matches!(st.state, State::Running | State::Expired) {
++            tracing::warn!(
++                last_seen = ?st.control_seen,
++                "control server unreachable; existing connections keep working"
++            );
++            rep.update(|s| s.state = State::Disconnected);
++        } else if !unreachable && st.state == State::Disconnected {
++            tracing::info!("control server reachable again");
++            rep.update(|s| s.state = State::Running);
++        }
++
++        if let Ok(Ok(me)) = tokio::time::timeout(t, dev.self_node()).await {
++            rep.update(|s| apply_self(s, &me, &advertise));
++        }
++        match tokio::time::timeout(t, dev.is_authorized()).await {
++            Ok(Ok(AuthState::NotAuthorized(url))) => {
++                if rep.get().login_url.as_deref() != Some(url.as_str()) {
++                    tracing::warn!(%url, "node no longer authorized; visit the URL to log in again");
++                }
++                rep.update(|s| {
++                    s.state = State::NeedsLogin;
++                    s.login_url = Some(url.to_string());
++                });
++            }
++            Ok(Err(tailscale::Error::AuthKeyRejected)) => rep.update(|s| {
++                s.state = State::KeyRejected;
++                s.login_url = None;
++                s.error = Some(KEY_REJECTED.into());
++            }),
++            Ok(Ok(AuthState::Authorized)) => rep.update(|s| {
++                if matches!(s.state, State::NeedsLogin | State::KeyRejected) {
++                    s.state = State::Running;
++                    s.login_url = None;
++                    s.error = None;
++                }
++            }),
++            // Control unreachable: keep the last known state.
++            _ => {}
++        }
++        let st = rep.get();
++        let expired = st.key_expiry.is_some_and(|e| e <= status::now());
++        if expired && st.state == State::Running {
++            tracing::warn!("node key expired; peers will drop this node until it logs in again");
++            rep.update(|s| s.state = State::Expired);
++        } else if !expired && st.state == State::Expired {
++            // Expiry extended or disabled in the admin console.
++            tracing::info!("node key valid again");
++            rep.update(|s| s.state = State::Running);
++        }
++
++        let st = rep.get();
++        match st.state {
++            State::NeedsLogin | State::KeyRejected => status::mark_registered(&state, None),
++            State::Running | State::Expired => status::mark_registered(&state, Some(&st)),
++            State::Connecting | State::Disconnected => {}
++        }
++    }
++}
++
+ /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
+ fn local_subnets() -> Vec<IpNet> {
+     let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
+diff --git a/crates/tsrsd/src/status.rs b/crates/tsrsd/src/status.rs
+new file mode 100644
+index 0000000..a4edaf7
+--- /dev/null
++++ b/crates/tsrsd/src/status.rs
+@@ -0,0 +1,194 @@
++//! Machine-readable status for front ends (LuCI): a small JSON file, rewritten atomically
++//! whenever something changes. tsrsd has no local API; this is the only status interface.
++
++use std::{
++    path::{Path, PathBuf},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++    time::{SystemTime, UNIX_EPOCH},
++};
++
++use serde::Serialize;
++
++/// Where tsrsd is in its life cycle.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
++#[serde(rename_all = "snake_case")]
++pub enum State {
++    /// Started, waiting for the control server (network down, server unreachable, ...).
++    #[default]
++    Connecting,
++    /// Not authorized: `login_url` has the interactive login link.
++    NeedsLogin,
++    /// The auth key was rejected (invalid, expired or an already-used one-off key).
++    KeyRejected,
++    /// Registered and passing traffic.
++    Running,
++    /// Registered, but the node key has expired: peers drop this node until it logs in again.
++    Expired,
++    /// Registered, but the control server hasn't been heard from for a while (network cut,
++    /// server down). Existing connections keep working; changes (new peers, routes, key expiry)
++    /// don't arrive until it is back.
++    Disconnected,
++}
++
++#[derive(Debug, Clone, Default, Serialize)]
++pub struct Status {
++    pub pid: u32,
++    pub state: State,
++    pub control_url: String,
++    pub login_url: Option<String>,
++    /// Last problem worth showing to a user (auth key rejected, ...).
++    pub error: Option<String>,
++    /// Name the control server gave this node.
++    pub hostname: Option<String>,
++    pub tailnet: Option<String>,
++    pub ipv4: Option<String>,
++    pub ipv6: Option<String>,
++    /// Node key expiry, unix seconds; `None` = never expires (or not known yet).
++    pub key_expiry: Option<i64>,
++    /// Subnets this node advertises.
++    pub advertised: Vec<String>,
++    /// Advertised subnets the control server approved (in the self node's allowed IPs).
++    pub approved: Vec<String>,
++    /// Peer subnet routes currently installed in the kernel.
++    pub peer_routes: Vec<String>,
++    /// When this tsrsd process started, unix seconds.
++    pub started: i64,
++    /// When the control server was last heard from (once logged in), unix seconds.
++    pub control_seen: Option<i64>,
++    /// When this file was last written, unix seconds. Rewritten at least every
++    /// [`HEARTBEAT_SECS`] while tsrsd runs, so an older file means tsrsd is stuck.
++    pub updated: i64,
++}
++
++/// The status file is rewritten at least this often.
++pub const HEARTBEAT_SECS: i64 = 30;
++
++pub fn now() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs() as i64)
++        .unwrap_or(0)
++}
++
++/// Shared status plus the file it is mirrored to (no file: updates are kept in memory only).
++#[derive(Clone)]
++pub struct Reporter {
++    inner: Arc<Mutex<Status>>,
++    path: Option<PathBuf>,
++    /// Set by [`Reporter::remove`]: no more writes (a late heartbeat mustn't bring it back).
++    closed: Arc<AtomicBool>,
++}
++
++impl Reporter {
++    pub fn new(path: Option<PathBuf>, init: Status) -> Self {
++        let r = Self {
++            inner: Arc::new(Mutex::new(init)),
++            path,
++            closed: Arc::new(AtomicBool::new(false)),
++        };
++        r.update(|_| {});
++        r
++    }
++
++    pub fn get(&self) -> Status {
++        self.inner.lock().unwrap().clone()
++    }
++
++    /// Apply `f`; rewrite the file if anything changed (the timestamp alone doesn't count).
++    pub fn update(&self, f: impl FnOnce(&mut Status)) {
++        let mut st = self.inner.lock().unwrap();
++        let before = serde_json::to_string(&*st).unwrap_or_default();
++        f(&mut st);
++        let after = serde_json::to_string(&*st).unwrap_or_default();
++        if before == after && st.updated != 0 {
++            return;
++        }
++        st.updated = now();
++        self.write(&st);
++    }
++
++    /// Rewrite the file if it is due for a heartbeat, even if nothing changed, so readers can
++    /// tell a live tsrsd from a stuck one. Call this more often than [`HEARTBEAT_SECS`].
++    pub fn heartbeat(&self) {
++        let mut st = self.inner.lock().unwrap();
++        if now() - st.updated < HEARTBEAT_SECS {
++            return;
++        }
++        st.updated = now();
++        self.write(&st);
++    }
++
++    fn write(&self, st: &Status) {
++        let Some(path) = &self.path else { return };
++        if self.closed.load(Ordering::SeqCst) {
++            return;
++        }
++        let Ok(json) = serde_json::to_vec_pretty(st) else {
++            return;
++        };
++        if let Some(dir) = path.parent() {
++            let _ = std::fs::create_dir_all(dir);
++        }
++        let tmp = path.with_extension("tmp");
++        let res = std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, path));
++        if let Err(e) = res {
++            tracing::debug!(path = ?path, error = %e, "writing status file");
++        }
++    }
++
++    /// Remove the file (clean shutdown: a missing file means "not running").
++    pub fn remove(&self) {
++        // Under the lock, so a write in progress finishes before the file goes.
++        let _st = self.inner.lock().unwrap();
++        self.closed.store(true, Ordering::SeqCst);
++        if let Some(path) = &self.path {
++            let _ = std::fs::remove_file(path);
++        }
++    }
++}
++
++/// Persistent "this node identity is registered" marker next to the state file
++/// (`<state>.registered`), for front ends while tsrsd is stopped: the state file alone exists as
++/// soon as tsrsd ran once, even if the login never completed.
++///
++/// Contents: `pending` = this identity isn't (or is no longer) logged in; otherwise a small JSON
++/// object with the node's name, tailnet and address. No file = written by an older tsrsd: front
++/// ends fall back to "state file not empty".
++pub fn registered_path(state: &Path) -> PathBuf {
++    let mut p = state.as_os_str().to_owned();
++    p.push(".registered");
++    PathBuf::from(p)
++}
++
++#[derive(Serialize)]
++struct Registered<'a> {
++    hostname: Option<&'a str>,
++    tailnet: Option<&'a str>,
++    ipv4: Option<&'a str>,
++}
++
++/// Record the login state of this identity: `Some(status)` = registered (with what to show),
++/// `None` = not logged in. Writes only when the contents change (the file lives on flash).
++pub fn mark_registered(state: &Path, st: Option<&Status>) {
++    let body = match st {
++        Some(s) => serde_json::to_string(&Registered {
++            hostname: s.hostname.as_deref(),
++            tailnet: s.tailnet.as_deref(),
++            ipv4: s.ipv4.as_deref(),
++        })
++        .unwrap_or_default(),
++        None => "pending".to_owned(),
++    } + "\n";
++    let path = registered_path(state);
++    if std::fs::read_to_string(&path).is_ok_and(|old| old == body) {
++        return;
++    }
++    let tmp = path.with_extension("registered.tmp");
++    let res = std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, &path));
++    if let Err(e) = res {
++        tracing::warn!(path = ?path, error = %e, "writing registered marker");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index a967e03..a14c4d2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -241,6 +241,17 @@ impl Device {
+             .try_into()
+     }
+ 
++    /// How long ago the control server last sent anything on the map stream (it sends
++    /// keep-alives about once a minute); `None` if nothing arrived since (re)connecting. A
++    /// growing value means control is unreachable even though the connection looks open.
++    pub async fn control_last_seen(&self) -> Result<Option<Duration>, Error> {
++        self.runtime
++            .ask(ts_runtime::LastMapUpdate)
++            .await
++            .map_err(ts_runtime::Error::from)
++            .map_err(Into::into)
++    }
++
+     /// Get this [`Device`]'s IPv4 tailnet address.
+     pub async fn ipv4_addr(&self) -> Result<Ipv4Addr, Error> {
+         self.runtime
+-- 
+2.43.0
+

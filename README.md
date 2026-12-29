@@ -21,11 +21,20 @@
 
 ## 补丁分组
 
-| 目录 | 用途 |
-|---|---|
-| `patches/common/` | 两边共用：tsrsd 本体、子网路由、稳定性和直连修复、NEON 会话加密（移植自上游 #560） |
-| `patches/router/` | 只给 6.x 内核、内存小的路由器：给收发队列加上限（`--queue-limit KB`，每个队列默认 1024，0 = 不限）；与 PassWall2 共存（`--tcp-fwmark`、`--passwall2`） |
-| `patches/car/` | 只给 i.MX6 车机（Android 4.4、内核 3.0）：内置 DNS、`getprop`、`/dev/tun`、busybox `ip`、`throw` 路由降级；带 `--dns`、`--ip-cmd`、`--resolve` |
+一共 8 个，按用途合并（括号里是合并前的编号）：
+
+| 目录 | 补丁 | 内容 |
+|---|---|---|
+| `patches/common/`<br>两边共用 | 0001 | 数据面：对已关闭的通道丢包，不再 panic。来自上游贡献者，上游修了就删 |
+| | 0002 | tsrsd 本体：内核 TUN、子网路由、策略路由和 fwmark、多线程，以及让它能长期跑的上游修复（0002–0004、0007、0008） |
+| | 0003 | P2P 直连：空闲保活、路径探测修复、固定 UDP 端口、接收出错不停、换网后重新 STUN（0005、0010–0012，和 0006 里的探测修复） |
+| | 0004 | 登录和状态：状态文件、一次性 key 文件、注册标记、`disconnected`、停止时清理（0013–0016） |
+| | 0005 | 会话加密改用 aws-lc，armv7 和 aarch64 都有 NEON 实现（移植自上游 #560；基线升到 0.8.0 以后就删） |
+| `patches/router/`<br>只给 6.x 内核、内存小的路由器 | 0001 | 收发队列上限：`--queue-limit KB`，每个队列默认 1024，0 = 不限 |
+| | 0002 | 与 PassWall2 共存：`--tcp-fwmark`、`--passwall2`、FakeDNS 假地址、共用 UDP 端口（0017–0019） |
+| `patches/car/`<br>只给 i.MX6 车机（Android 4.4、内核 3.0） | 0001 | 内置 DNS、`getprop`、`/dev/tun`、busybox `ip`、`throw` 路由降级，带 `--dns`、`--ip-cmd`、`--resolve`（0006） |
+
+想单独撤掉其中某一处时，合并前的一个个补丁在 git 历史里：`git log -- patches/common` 找到"补丁合并成 8 个"那次提交，看它的上一个提交。
 
 `./build.sh aarch64` 用 common + router（`opt-level=z`），`./build.sh arm` 用 common + car（`opt-level=3`）。
 router 和 car 都直接接在 common 后面，不能叠在一起用。改了补丁后，`build.sh` 会拒绝复用旧源码树，把 `$WORK/router` 或 `$WORK/car` 移走再编。
@@ -77,6 +86,7 @@ logread -e tsrsd
   - `--fwmark`：自定义 socket 标记值。程序默认 `0x80000`，OpenWrt 包的 init 传 `0x800ff`（见下面"与 PassWall2 共存"）。
   - `--tcp-fwmark`（仅路由器版）：控制服务器和 DERP 的 TCP 连接单独用另一个标记。
   - `--passwall2`（仅路由器版）：把对端宣告的公网网段加进 PassWall2 的直连集合。
+  - `--queue-limit KB`（仅路由器版）：每个收发队列的内存上限，默认 1024，0 = 不限。
   - `--port`：直连 UDP 端口，IPv4 和 IPv6 共用（IPv6 socket 设了 `IPV6_V6ONLY`），默认 41641，与 tailscaled 相同；0 表示随机，端口被占用时自动改用随机端口。
 - 直连端口放行（0.1.0-r5 起）：UCI `port`（默认 `41641`）和 `open_port`（默认 `1`）。启用时 init 脚本写 `/usr/share/nftables.d/chain-pre/input_wan/90-tsrsd-port.nft`，在 wan 区域放行这个 UDP 端口（IPv4 和 IPv6），内容变了才重载防火墙；关闭 tsrsd、关掉 `open_port` 或端口设为 0 时删除。IPv6 没有 NAT，不放行的话对端主动发来的 disco 会被 wan 的 input 策略丢掉。
 - STUN 只用控制服务器下发的 DERP 列表（0.1.0-r4 的小米 STUN 补丁已撤掉，避免和 DERP 看到的映射不一致）。除了每 20 秒一次，本机地址或默认路由接口变化（例如 PPPoE 重拨）后约 2 秒也会重新 STUN。
@@ -103,7 +113,7 @@ PassWall2 的"路由器本机代理"（默认开）会接管 tsrsd 自己的连�
 
 要求 PassWall2 2026-09-09 以后的版本（从那时起按 `mark & 0xff` 判断绕过，更早的只认完整的 `0xff`）。
 
-测试（`lab/passwall2/`，用 PassWall2 7d543f5 自己的 `nftables.sh` 生成规则，xray 26.3.27、sing-box 1.14.12，对端是 Go tailscaled）：两个内核 × TPROXY/Redirect × 开关两档 × FakeDNS 开关，16 种组合全部通过。没测到的：IPv6（测试机内核关了 IPv6，只核对过规则）、iptables 版规则、真实路由器。
+测试（`lab/passwall2/`，用 PassWall2 7d543f5 自己的 `nftables.sh` 生成规则，xray 26.3.27、sing-box 1.14.12，对端是 Go tailscaled）：两个内核 × TPROXY/Redirect × 开关两档 × FakeDNS 开关，16 种组合全部通过；补丁合并后的 r10 重跑过，结果一样。没测到的：IPv6（测试机内核关了 IPv6，只核对过规则）、iptables 版规则、真实路由器。
 
 ```sh
 cd lab/passwall2            # 需要 root；BIN 目录放 xray、sing-box、headscale、tailscale、tailscaled

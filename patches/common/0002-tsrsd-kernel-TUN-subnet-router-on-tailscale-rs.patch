@@ -1,47 +1,89 @@
-From 8aae24ff7b14c05182cd01cd58f2ad1c885b6639 Mon Sep 17 00:00:00 2001
-From: tsrs-proto <tsrs-proto@localhost>
-Date: Sun, 6 Dec 2026 03:06:56 +0800
-Subject: [PATCH 02/14] tsrsd prototype: kernel-TUN subnet router on
- tailscale-rs
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Tue, 29 Dec 2026 05:15:18 +0000
+Subject: [PATCH] tsrsd: kernel-TUN subnet router on tailscale-rs
 
-- ts_control/runtime: advertise_routes (HostInfo.RoutableIPs) in register + map requests
+The tsrsd daemon and what the library lacked for it. (Merges the former patches 0002-0004, 0007
+and 0008.)
+
+tsrsd: TUN via ioctl, tailnet routes in table 52 behind policy rules like tailscaled's, peer
+subnet routes synced to the kernel.
+- --table main: routes in the main table without policy rules.
+- Peer routes that overlap a directly connected subnet are skipped.
+- --threads N (tokio multi-thread runtime, default 1). Lab (x86): 1 thread 1357/1546 Mbit/s at
+  78-87% of a core; 4 threads 1905/1812 Mbit/s at 133-159%; +0.2-0.4 MB RSS per extra worker.
+  Crypto stays in the single dataplane actor, so the gain is limited and CPU per Mbit rises; keep 1
+  for <=50 Mbit/s uplinks.
+- Without --hostname, use /proc/sys/kernel/hostname like tailscaled (control otherwise names the
+  node "node-N").
+- No ANSI colours when stderr isn't a terminal (procd/logd, log files).
+
+Own underlay sockets are marked (SO_MARK 0x80000) and policy rules send marked packets to the main
+table, like tailscaled. Without it, disco/WireGuard packets to a peer endpoint inside an accepted
+subnet route are routed back into the TUN device and loop (observed: ~9k pkt/s amplification
+between two tsrsd routers).
+
+Library:
+- ts_control/runtime: advertise_routes (HostInfo.RoutableIPs) in register + map requests.
 - runtime/tailscale: raw packet transport for all inbound self routes (own addrs + advertised
-  subnets), Device::take_raw_packets, Device::peer_subnet_routes
-- runtime: retry control dial with backoff instead of failing on_start (restart budget exhaustion)
-- runtime: reconnect DERP runner with backoff (based on linyiru/tailscale-rs@9922d68, #439)
-- runtime: canonicalize IPv4-mapped STUN addresses
-- netmon(linux): run initial netlink dumps sequentially (EBUSY, #485)
-- tls_util: TS_EXTRA_CA_FILE for private control-server CAs
-- vendor/kameo: fix forward/try_forward error path panicking on full/closed mailbox
-- tsrsd: daemon (TUN via ioctl, table-52 policy routing, peer route sync)
+  subnets), Device::take_raw_packets, Device::peer_subnet_routes.
+- tls_util: TS_EXTRA_CA_FILE for private control-server CAs.
+
+Fixes:
+- runtime: retry the control dial with backoff instead of failing on_start, which used up the
+  restart budget within a millisecond and lost control for good.
+- runtime: reconnect the DERP runner with backoff (based on linyiru/tailscale-rs@9922d68, #439).
+- ts_derp: no panic when no DERP server is reachable.
+- runtime: canonicalize IPv4-mapped STUN addresses.
+- netmon(linux): run the initial netlink dumps one after another (EBUSY, #485).
+- register: approving an interactive login while the follow-up long-poll is pending makes control
+  answer "auth path not found" (the URL is single use). That was logged as an ERROR and recovered
+  only via the actor restart; now AuthFollowupGone -> register again without the URL.
+- vendor/kameo (kameo-0.21.1-forward-fix.diff): forward/try_forward panicked on a full or closed
+  mailbox. Regression test in crates/ts_runtime/tests/kameo_forward.rs.
 
 Claude-Session: https://claude.ai/code/session_01V955cs6hCU4E543qdTVmbA
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- Cargo.lock                                    |  17 +-
+ Cargo.lock                                    |  21 +-
  Cargo.toml                                    |   6 +
- .../ts_control/src/client/register.rs         |   2 +
+ crates/control_plane/ts_control/Cargo.toml    |   1 +
+ .../ts_control/src/client/register.rs         |  16 +-
  crates/control_plane/ts_control/src/config.rs |   9 +
+ .../ts_control/src/control_dialer.rs          |   4 +-
+ crates/net/underlay/ts_derp/Cargo.toml        |   2 +-
+ crates/net/underlay/ts_derp/src/client.rs     |   5 +-
+ crates/net/underlay/ts_derp/src/dial.rs       |   4 +-
+ crates/net/underlay/ts_derp/src/error.rs      |   8 +
  .../net/underlay/ts_netmon/src/linux/mod.rs   |  15 +-
- crates/ts_runtime/src/control_runner.rs       |  37 ++-
- crates/ts_runtime/src/lib.rs                  |  99 +++++-
+ crates/ts_runtime/Cargo.toml                  |   2 +-
+ crates/ts_runtime/src/control_runner.rs       |  45 +-
+ crates/ts_runtime/src/direct.rs               |   4 +-
+ crates/ts_runtime/src/lib.rs                  |  99 ++++-
  crates/ts_runtime/src/multiderp/uniderp.rs    |  19 +-
  crates/ts_runtime/src/peer_tracker.rs         |  25 ++
  crates/ts_runtime/src/stunner.rs              |   3 +
- crates/ts_runtime/tests/kameo_forward.rs      |  82 +++++
- crates/tsrsd/Cargo.toml                       |  16 +
- crates/tsrsd/src/main.rs                      | 311 ++++++++++++++++++
- crates/tsrsd/src/tun.rs                       | 118 +++++++
+ crates/ts_runtime/tests/kameo_forward.rs      |  82 ++++
+ crates/tsrsd/Cargo.toml                       |  17 +
+ crates/tsrsd/src/main.rs                      | 403 ++++++++++++++++++
+ crates/tsrsd/src/tun.rs                       | 118 +++++
+ crates/utils/ts_http_util/Cargo.toml          |   1 +
+ crates/utils/ts_http_util/src/lib.rs          |   2 +-
  crates/utils/ts_tls_util/src/lib.rs           |  23 +-
+ crates/utils/ts_util/Cargo.toml               |   4 +
+ crates/utils/ts_util/src/lib.rs               |   2 +
+ crates/utils/ts_util/src/sockmark.rs          |  71 +++
  src/config/mod.rs                             |  18 +
- src/lib.rs                                    |  69 ++++
- 17 files changed, 842 insertions(+), 27 deletions(-)
+ src/lib.rs                                    |  69 +++
+ 30 files changed, 1059 insertions(+), 39 deletions(-)
  create mode 100644 crates/ts_runtime/tests/kameo_forward.rs
  create mode 100644 crates/tsrsd/Cargo.toml
  create mode 100644 crates/tsrsd/src/main.rs
  create mode 100644 crates/tsrsd/src/tun.rs
+ create mode 100644 crates/utils/ts_util/src/sockmark.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 4093b41..76368b4 100644
+index 4093b41..22d6c89 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -2752,8 +2752,6 @@ dependencies = [
@@ -69,7 +111,29 @@ index 4093b41..76368b4 100644
   "ts_runtime",
   "ts_test_util",
   "url",
-@@ -6699,6 +6699,19 @@ dependencies = [
+@@ -6200,6 +6200,7 @@ dependencies = [
+  "ts_packetfilter",
+  "ts_packetfilter_state",
+  "ts_tls_util",
++ "ts_util",
+  "url",
+  "zerocopy",
+ ]
+@@ -6377,6 +6378,7 @@ dependencies = [
+  "tracing-test",
+  "ts_test_util",
+  "ts_tls_util",
++ "ts_util",
+  "url",
+ ]
+ 
+@@ -6694,11 +6696,26 @@ dependencies = [
+  "futures-core",
+  "futures-util",
+  "heapless",
++ "libc",
+  "pin-project-lite",
+  "tokio",
   "tokio-stream",
  ]
  
@@ -83,6 +147,7 @@ index 4093b41..76368b4 100644
 + "tokio",
 + "tracing",
 + "tracing-subscriber",
++ "ts_util",
 + "url",
 +]
 +
@@ -119,11 +184,52 @@ index 29c733c..38146bb 100644
 +
 +[patch.crates-io]
 +kameo = { path = "../vendor/kameo" }
+diff --git a/crates/control_plane/ts_control/Cargo.toml b/crates/control_plane/ts_control/Cargo.toml
+index 73c2808..8bb82d8 100644
+--- a/crates/control_plane/ts_control/Cargo.toml
++++ b/crates/control_plane/ts_control/Cargo.toml
+@@ -12,6 +12,7 @@ license.workspace = true
+ rust-version.workspace = true
+ 
+ [dependencies]
++ts_util = { workspace = true, features = ["net"] }
+ # Our crates.
+ ts_bitset.workspace = true
+ ts_capabilityversion = { workspace = true, features = ["serde"] }
 diff --git a/crates/control_plane/ts_control/src/client/register.rs b/crates/control_plane/ts_control/src/client/register.rs
-index 4011250..eec713a 100644
+index 4011250..460107d 100644
 --- a/crates/control_plane/ts_control/src/client/register.rs
 +++ b/crates/control_plane/ts_control/src/client/register.rs
-@@ -134,6 +134,8 @@ pub async fn register(
+@@ -22,6 +22,11 @@ pub enum RegistrationError {
+     #[error("Network error")]
+     NetworkError,
+ 
++    /// The interactive-login follow-up URL is no longer valid (used or expired); register again
++    /// without it.
++    #[error("interactive auth follow-up no longer valid")]
++    AuthFollowupGone,
++
+     /// An internal error occurred.
+     #[error("error during registration: {0}")]
+     Internal(InternalErrorKind),
+@@ -92,7 +97,7 @@ impl From<RegistrationError> for crate::Error {
+             RegistrationError::Internal(k) => {
+                 crate::Error::Internal(k.into(), crate::Operation::Registration)
+             }
+-            RegistrationError::NetworkError => {
++            RegistrationError::NetworkError | RegistrationError::AuthFollowupGone => {
+                 crate::Error::NetworkError(crate::Operation::Registration)
+             }
+         }
+@@ -125,6 +130,7 @@ pub async fn register(
+     http2_conn: &Http2<BytesBody>,
+ ) -> Result<(), RegistrationError> {
+     let node_public_key = node_keystate.node_keys.public;
++    let is_followup = followup.is_some();
+     let network_lock_public_key = node_keystate.network_lock_keys.public;
+ 
+     let register_req = RegisterRequest {
+@@ -134,6 +140,8 @@ pub async fn register(
              hostname: config.hostname.as_deref(),
              app: &config.format_client_name(),
              ipn_version: crate::PKG_VERSION,
@@ -132,6 +238,19 @@ index 4011250..eec713a 100644
              ..Default::default()
          },
          nl_key: Some(network_lock_public_key),
+@@ -176,6 +184,12 @@ pub async fn register(
+         let mut body = response.collect_bytes().await.unwrap_or_default();
+         body.truncate(512);
+         let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
++        if is_followup && body.contains("auth path not found") {
++            // The interactive-login follow-up URL is single use: once the user approves (or it
++            // expires), polling it again yields this. Not an error -- the caller re-registers.
++            tracing::debug!(%body, %status, "interactive auth follow-up consumed");
++            return Err(RegistrationError::AuthFollowupGone);
++        }
+         tracing::error!(%body, %status, "registration failed");
+ 
+         return Err(RegistrationError::Internal(InternalErrorKind::Http));
 diff --git a/crates/control_plane/ts_control/src/config.rs b/crates/control_plane/ts_control/src/config.rs
 index b70c98f..2667eb9 100644
 --- a/crates/control_plane/ts_control/src/config.rs
@@ -166,6 +285,98 @@ index b70c98f..2667eb9 100644
          }
      }
  }
+diff --git a/crates/control_plane/ts_control/src/control_dialer.rs b/crates/control_plane/ts_control/src/control_dialer.rs
+index 13a2b44..d304f41 100644
+--- a/crates/control_plane/ts_control/src/control_dialer.rs
++++ b/crates/control_plane/ts_control/src/control_dialer.rs
+@@ -80,7 +80,7 @@ impl Debug for ControlTcpDialer<'_> {
+ impl TcpDialer for ControlTcpDialer<'_> {
+     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
+         match self {
+-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
++            ControlTcpDialer::UseDns => ts_util::sockmark::tcp_connect(format!("{host}:{port}")).await,
+             ControlTcpDialer::Planned {
+                 candidate,
+                 attempted: used,
+@@ -90,7 +90,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
+ 
+                 match candidate.mode {
+                     DialMode::Ip(ip) => {
+-                        TcpStream::connect((ip, port))
++                        ts_util::sockmark::tcp_connect((ip, port))
+                             .timeout(candidate.timeout)
+                             .await?
+                     }
+diff --git a/crates/net/underlay/ts_derp/Cargo.toml b/crates/net/underlay/ts_derp/Cargo.toml
+index af3ca41..4e5deb6 100644
+--- a/crates/net/underlay/ts_derp/Cargo.toml
++++ b/crates/net/underlay/ts_derp/Cargo.toml
+@@ -17,7 +17,7 @@ ts_keys.workspace = true
+ ts_packet.workspace = true
+ ts_tls_util.workspace = true
+ ts_transport.workspace = true
+-ts_util = { workspace = true, features = ["alloc"] }
++ts_util = { workspace = true, features = ["alloc", "net"] }
+ 
+ # Unconditionally required dependencies.
+ bytes.workspace = true
+diff --git a/crates/net/underlay/ts_derp/src/client.rs b/crates/net/underlay/ts_derp/src/client.rs
+index 726ddb6..d24e488 100644
+--- a/crates/net/underlay/ts_derp/src/client.rs
++++ b/crates/net/underlay/ts_derp/src/client.rs
+@@ -34,7 +34,7 @@ pub struct Client<Io> {
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
++    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
+         return Ok(None);
+     };
+ 
+@@ -214,7 +214,8 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.unwrap();
++        // `None` means every server in the region failed to dial: an error, not a bug.
++        let conn = connect(region).await?.ok_or(Error::NoReachableServer)?;
+ 
+         Client::handshake(conn, node_keypair).await
+     }
+diff --git a/crates/net/underlay/ts_derp/src/dial.rs b/crates/net/underlay/ts_derp/src/dial.rs
+index 94ff2f8..d61ce08 100644
+--- a/crates/net/underlay/ts_derp/src/dial.rs
++++ b/crates/net/underlay/ts_derp/src/dial.rs
+@@ -199,8 +199,8 @@ async fn dial_by_ipusage(
+         IpUsage::FixedAddr(ip) => {
+             let ip = ip.into();
+ 
+-            TcpStream::connect((ip, port)).await.map(Some)
++            ts_util::sockmark::tcp_connect((ip, port)).await.map(Some)
+         }
+-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
++        IpUsage::UseDns => ts_util::sockmark::tcp_connect((hostname, port)).await.map(Some),
+     }
+ }
+diff --git a/crates/net/underlay/ts_derp/src/error.rs b/crates/net/underlay/ts_derp/src/error.rs
+index 4601e37..8fa1c65 100644
+--- a/crates/net/underlay/ts_derp/src/error.rs
++++ b/crates/net/underlay/ts_derp/src/error.rs
+@@ -28,6 +28,14 @@ pub enum Error {
+     /// Error in HTTP connection.
+     #[error("http error")]
+     Http,
++
++    /// None of the region's DERP servers could be reached.
++    #[error("no reachable DERP server in region")]
++    NoReachableServer,
++
++    /// Establishing the TLS connection to a DERP server failed.
++    #[error("dialing DERP server: {0}")]
++    Dial(#[from] crate::dial::Error),
+ }
+ 
+ impl From<ts_http_util::Error> for Error {
 diff --git a/crates/net/underlay/ts_netmon/src/linux/mod.rs b/crates/net/underlay/ts_netmon/src/linux/mod.rs
 index 13494dc..fd31da6 100644
 --- a/crates/net/underlay/ts_netmon/src/linux/mod.rs
@@ -193,8 +404,21 @@ index 13494dc..fd31da6 100644
  }
  
  fn stream() -> io::Result<impl Stream<Item = io::Result<Event>>> {
+diff --git a/crates/ts_runtime/Cargo.toml b/crates/ts_runtime/Cargo.toml
+index be88247..0d4e42a 100644
+--- a/crates/ts_runtime/Cargo.toml
++++ b/crates/ts_runtime/Cargo.toml
+@@ -32,7 +32,7 @@ ts_packetfilter_state.workspace = true
+ ts_transport.workspace = true
+ ts_derp.workspace = true
+ ts_tunnel.workspace = true
+-ts_util.workspace = true
++ts_util = { workspace = true, features = ["net"] }
+ 
+ # Unconditionally required dependencies.
+ futures.workspace = true
 diff --git a/crates/ts_runtime/src/control_runner.rs b/crates/ts_runtime/src/control_runner.rs
-index 0800879..077d9db 100644
+index 0800879..6e88e7f 100644
 --- a/crates/ts_runtime/src/control_runner.rs
 +++ b/crates/ts_runtime/src/control_runner.rs
 @@ -109,16 +109,30 @@ impl kameo::Actor for ControlRunner {
@@ -238,7 +462,22 @@ index 0800879..077d9db 100644
  
          Task::supervise_with(&slf, {
              let aref = slf.downgrade();
-@@ -328,6 +342,9 @@ impl ControlRunner {
+@@ -144,6 +158,14 @@ impl kameo::Actor for ControlRunner {
+                         )
+                         .await;
+ 
++                        if let Err(RegistrationError::AuthFollowupGone) = result {
++                            // Approved (or expired) while we were waiting on the follow-up URL:
++                            // register again without it; this either succeeds or yields a new URL.
++                            tracing::info!("interactive login completed or expired, re-registering");
++                            followup = None;
++                            continue;
++                        }
++
+                         if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
+                             tracing::warn!(auth_url = %u, "machine not authorized");
+                             followup = Some(u.clone());
+@@ -328,6 +350,9 @@ impl ControlRunner {
          let host_info = request.host_info.get_or_insert_default();
          host_info.app = &client_name;
          host_info.ipn_version = ts_control::PKG_VERSION;
@@ -248,6 +487,26 @@ index 0800879..077d9db 100644
  
          f(request).await
      }
+diff --git a/crates/ts_runtime/src/direct.rs b/crates/ts_runtime/src/direct.rs
+index 6620efa..42cb83a 100644
+--- a/crates/ts_runtime/src/direct.rs
++++ b/crates/ts_runtime/src/direct.rs
+@@ -103,13 +103,13 @@ impl kameo::Actor for DirectActor {
+             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
+             .await?;
+ 
+-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
++        let sock4 = ts_util::sockmark::udp_bind("0.0.0.0:0").await.unwrap();
+         let sock4 = Arc::new(sock4);
+         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+ 
+         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
+ 
+-        let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
++        let sock6 = ts_util::sockmark::udp_bind("[::]:0").await.ok().map(Arc::new);
+         if let Some(sock6) = sock6.as_ref() {
+             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
 diff --git a/crates/ts_runtime/src/lib.rs b/crates/ts_runtime/src/lib.rs
 index a70400a..dfe65e1 100644
 --- a/crates/ts_runtime/src/lib.rs
@@ -569,10 +828,10 @@ index 0000000..3e8f6d0
 +}
 diff --git a/crates/tsrsd/Cargo.toml b/crates/tsrsd/Cargo.toml
 new file mode 100644
-index 0000000..ac186b8
+index 0000000..bc55cec
 --- /dev/null
 +++ b/crates/tsrsd/Cargo.toml
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +[package]
 +name = "tsrsd"
 +description = "Prototype kernel-TUN subnet router daemon built on tailscale-rs"
@@ -585,16 +844,17 @@ index 0000000..ac186b8
 +tailscale = { path = "../.." }
 +ipnet.workspace = true
 +url.workspace = true
++ts_util = { workspace = true, features = ["net"] }
 +libc = "0.2"
-+tokio = { workspace = true, features = ["rt", "macros", "net", "time", "signal"] }
++tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time", "signal"] }
 +tracing.workspace = true
 +tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
 new file mode 100644
-index 0000000..598c618
+index 0000000..4b17c66
 --- /dev/null
 +++ b/crates/tsrsd/src/main.rs
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,403 @@
 +//! `tsrsd`: prototype Tailscale subnet router daemon on top of tailscale-rs.
 +//!
 +//! Kernel TUN data path: the tailnet's inbound traffic for this node (its own tailnet addresses
@@ -631,8 +891,13 @@ index 0000000..598c618
 +  --advertise-routes CIDRS  comma-separated subnets to advertise
 +  --accept-routes           install kernel routes for subnets advertised by peers
 +  --route-poll SECS         how often to resync peer routes (default: 5)
-+  --table N                 routing table for tailnet routes (default: 52); like tailscaled,
-+                            policy rules make the main table win except for its default route
++  --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
++  --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
++                            marked packets bypass tailnet routes (prevents routing loops)
++  --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
++                            policy rules make the main table win except for its default route.
++                            'main' installs routes in the main table without policy rules
++                            (for kernels < 3.12, which lack suppress_prefixlength)
 +";
 +
 +struct Args {
@@ -645,7 +910,9 @@ index 0000000..598c618
 +    advertise: Vec<IpNet>,
 +    accept_routes: bool,
 +    route_poll: u64,
-+    table: u32,
++    table: String,
++    fwmark: u32,
++    threads: usize,
 +}
 +
 +fn parse_args() -> Result<Args, String> {
@@ -660,7 +927,9 @@ index 0000000..598c618
 +        advertise: vec![],
 +        accept_routes: false,
 +        route_poll: 5,
-+        table: 52,
++        table: "52".into(),
++        fwmark: 0x80000,
++        threads: 1,
 +    };
 +
 +    while let Some(flag) = it.next() {
@@ -684,7 +953,22 @@ index 0000000..598c618
 +            "--route-poll" => {
 +                a.route_poll = val("--route-poll")?.parse().map_err(|e| format!("--route-poll: {e}"))?
 +            }
-+            "--table" => a.table = val("--table")?.parse().map_err(|e| format!("--table: {e}"))?,
++            "--table" => {
++                let t = val("--table")?;
++                if t != "main" && t.parse::<u32>().is_err() {
++                    return Err(format!("--table: expected a number or 'main', got {t}"));
++                }
++                a.table = t;
++            }
++            "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
++            "--fwmark" => {
++                let v = val("--fwmark")?;
++                a.fwmark = match v.strip_prefix("0x") {
++                    Some(hex) => u32::from_str_radix(hex, 16),
++                    None => v.parse(),
++                }
++                .map_err(|e| format!("--fwmark: {e}"))?;
++            }
 +            "-h" | "--help" => return Err(String::new()),
 +            other => return Err(format!("unknown argument {other}")),
 +        }
@@ -713,13 +997,23 @@ index 0000000..598c618
 +
 +/// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
 +/// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
-+fn rules(add: bool, table: &str) {
++fn rules(add: bool, table: &str, fwmark: u32) {
++    if table == "main" || table == "254" {
++        return;
++    }
 +    let op = if add { "add" } else { "del" };
++    let mark = format!("{fwmark:#x}/0xff0000");
 +    for fam in ["-4", "-6"] {
 +        // Remove leftovers from a previous run first so rules don't pile up.
 +        if add {
-+            while ip_quiet(&[fam, "rule", "del", "pref", "5230"]) {}
-+            while ip_quiet(&[fam, "rule", "del", "pref", "5270"]) {}
++            for pref in ["5210", "5230", "5250", "5270"] {
++                while ip_quiet(&[fam, "rule", "del", "pref", pref]) {}
++            }
++        }
++        if fwmark != 0 {
++            // Our own underlay packets: main table only, never the tailnet table.
++            ip(&[fam, "rule", op, "pref", "5210", "fwmark", &mark, "lookup", "main"]);
++            ip(&[fam, "rule", op, "pref", "5250", "fwmark", &mark, "unreachable"]);
 +        }
 +        ip(&[fam, "rule", op, "pref", "5230", "lookup", "main", "suppress_prefixlength", "0"]);
 +        ip(&[fam, "rule", op, "pref", "5270", "lookup", table]);
@@ -738,9 +1032,12 @@ index 0000000..598c618
 +    if matches!(net, IpNet::V4(_)) { "-4" } else { "-6" }
 +}
 +
-+#[tokio::main(flavor = "current_thread")]
-+async fn main() {
++fn main() {
++    // procd/logd and log files don't render ANSI colours.
++    let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
 +    tracing_subscriber::fmt()
++        .with_ansi(ansi)
++        .with_writer(std::io::stderr)
 +        .with_env_filter(
 +            tracing_subscriber::EnvFilter::try_from_default_env()
 +                .unwrap_or_else(|_| "info".into()),
@@ -758,18 +1055,42 @@ index 0000000..598c618
 +        }
 +    };
 +
-+    if let Err(e) = run(args).await {
++    let rt = if args.threads == 1 {
++        tokio::runtime::Builder::new_current_thread().enable_all().build()
++    } else {
++        let mut b = tokio::runtime::Builder::new_multi_thread();
++        if args.threads > 1 {
++            b.worker_threads(args.threads);
++        }
++        b.thread_name("tsrsd-worker").enable_all().build()
++    };
++    let rt = match rt {
++        Ok(rt) => rt,
++        Err(e) => {
++            eprintln!("tsrsd: building runtime: {e}");
++            std::process::exit(1);
++        }
++    };
++
++    if let Err(e) = rt.block_on(run(args)) {
 +        tracing::error!(error = %e, "fatal");
 +        std::process::exit(1);
 +    }
 +}
 +
 +async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
++    ts_util::sockmark::set_socket_mark(args.fwmark);
 +    let mut config = Config::default_with_key_file(&args.state).await?;
 +    if let Some(u) = &args.control_url {
 +        config.control_server_url = u.clone();
 +    }
-+    config.requested_hostname = args.hostname.clone();
++    // Like tailscaled: default to the system hostname (otherwise control names it "node-N").
++    config.requested_hostname = args.hostname.clone().or_else(|| {
++        std::fs::read_to_string("/proc/sys/kernel/hostname")
++            .ok()
++            .map(|h| h.trim().to_owned())
++            .filter(|h| !h.is_empty() && h != "(none)")
++    });
 +    config.client_name = Some("tsrsd".into());
 +    config.advertise_routes = args.advertise.clone();
 +    config.raw_packets = true;
@@ -797,8 +1118,8 @@ index 0000000..598c618
 +    ip(&["link", "set", "dev", &ifname, "mtu", &mtu, "up"]);
 +    ip(&["-4", "addr", "replace", &format!("{v4}/32"), "dev", &ifname]);
 +    ip(&["-6", "addr", "replace", &format!("{v6}/128"), "dev", &ifname]);
-+    let table = args.table.to_string();
-+    rules(true, &table);
++    let table = args.table.clone();
++    rules(true, &table, args.fwmark);
 +    ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
 +    ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
 +
@@ -857,6 +1178,15 @@ index 0000000..598c618
 +                            .into_iter()
 +                            .filter(|r| !is_tailnet_range(r))
 +                            .filter(|r| !own.iter().any(|o| o.contains(r) || r.contains(o)))
++                            // Never shadow a subnet that's directly connected here.
++                            .filter(|r| {
++                                let local = local_subnets();
++                                let clash = local.iter().any(|l| l.contains(r) || r.contains(l));
++                                if clash {
++                                    tracing::debug!(route = %r, "skipping peer route overlapping a local subnet");
++                                }
++                                !clash
++                            })
 +                            .collect();
 +
 +                        for r in want.difference(&installed) {
@@ -890,12 +1220,34 @@ index 0000000..598c618
 +    if let Some(r) = routes {
 +        r.abort();
 +    }
-+    rules(false, &table);
++    rules(false, &table, args.fwmark);
 +    // Routes on the TUN interface disappear with it when the process exits.
 +    if let Ok(dev) = Arc::try_unwrap(dev) {
 +        dev.shutdown(Some(Duration::from_secs(3))).await;
 +    }
 +    Ok(())
++}
++
++/// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
++fn local_subnets() -> Vec<IpNet> {
++    let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
++        return vec![];
++    };
++    String::from_utf8_lossy(&out.stdout)
++        .lines()
++        .filter_map(|l| {
++            let mut it = l.split_whitespace();
++            while let Some(tok) = it.next() {
++                if tok == "inet" || tok == "inet6" {
++                    return it.next()?.parse::<IpNet>().ok();
++                }
++            }
++            None
++        })
++        .map(|n| n.trunc())
++        .filter(|n| !n.addr().is_loopback() && !is_tailnet_range(n) && n.prefix_len() > 0)
++        .filter(|n| !matches!(n, IpNet::V6(v6) if v6.addr().is_unicast_link_local()))
++        .collect()
 +}
 +
 +fn is_tailnet_range(r: &IpNet) -> bool {
@@ -1030,6 +1382,31 @@ index 0000000..919911c
 +        }
 +    }
 +}
+diff --git a/crates/utils/ts_http_util/Cargo.toml b/crates/utils/ts_http_util/Cargo.toml
+index 6f24436..34828eb 100644
+--- a/crates/utils/ts_http_util/Cargo.toml
++++ b/crates/utils/ts_http_util/Cargo.toml
+@@ -11,6 +11,7 @@ license.workspace = true
+ rust-version.workspace = true
+ 
+ [dependencies]
++ts_util = { workspace = true, features = ["net"] }
+ # Our crates.
+ ts_tls_util.workspace = true
+ 
+diff --git a/crates/utils/ts_http_util/src/lib.rs b/crates/utils/ts_http_util/src/lib.rs
+index 7945f12..290b62c 100644
+--- a/crates/utils/ts_http_util/src/lib.rs
++++ b/crates/utils/ts_http_util/src/lib.rs
+@@ -123,7 +123,7 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
+ }
+ 
+ async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
+-    let conn = TcpStream::connect((
++    let conn = ts_util::sockmark::tcp_connect((
+         url.host_str().ok_or(Error::InvalidInput)?,
+         url.port_or_known_default()
+             .ok_or(Error::InvalidInput)
 diff --git a/crates/utils/ts_tls_util/src/lib.rs b/crates/utils/ts_tls_util/src/lib.rs
 index 6e4e32f..ff580c7 100644
 --- a/crates/utils/ts_tls_util/src/lib.rs
@@ -1066,6 +1443,114 @@ index 6e4e32f..ff580c7 100644
  });
  
  /// Establishes a TLS stream with a server over an existing connection.
+diff --git a/crates/utils/ts_util/Cargo.toml b/crates/utils/ts_util/Cargo.toml
+index 07db91f..98f8e2a 100644
+--- a/crates/utils/ts_util/Cargo.toml
++++ b/crates/utils/ts_util/Cargo.toml
+@@ -16,6 +16,7 @@ pin-project-lite.workspace = true
+ 
+ futures-core = { workspace = true, optional = true }
+ tokio = { workspace = true, optional = true, features = ["time"] }
++libc = { version = "0.2", optional = true }
+ 
+ [dev-dependencies]
+ futures-util.workspace = true
+@@ -33,5 +34,8 @@ futures = ["futures-core"]
+ 
+ tokio = ["dep:tokio", "std", "futures"]
+ 
++# Socket marking helpers (SO_MARK) for underlay sockets.
++net = ["tokio", "tokio/net", "dep:libc"]
++
+ [lints]
+ workspace = true
+diff --git a/crates/utils/ts_util/src/lib.rs b/crates/utils/ts_util/src/lib.rs
+index bff3d7e..1f96c99 100644
+--- a/crates/utils/ts_util/src/lib.rs
++++ b/crates/utils/ts_util/src/lib.rs
+@@ -14,3 +14,5 @@ pub mod fmt;
+ pub mod fn_;
+ #[cfg(feature = "futures")]
+ pub mod futures;
++#[cfg(feature = "net")]
++pub mod sockmark;
+diff --git a/crates/utils/ts_util/src/sockmark.rs b/crates/utils/ts_util/src/sockmark.rs
+new file mode 100644
+index 0000000..0e1eefe
+--- /dev/null
++++ b/crates/utils/ts_util/src/sockmark.rs
+@@ -0,0 +1,71 @@
++//! Process-wide `SO_MARK` for the underlay sockets tailscale-rs opens (Linux).
++//!
++//! A node that routes tailnet subnets through a kernel TUN device must keep its *own* underlay
++//! traffic (control, DERP, STUN/disco, WireGuard) out of those routes, or packets to a peer
++//! endpoint that happens to sit inside an advertised subnet get routed back into the tunnel and
++//! loop. tailscaled solves this by marking its sockets (0x80000) and adding policy rules that
++//! send marked packets to the main table; [`set_socket_mark`] enables the same here.
++
++use core::sync::atomic::{AtomicU32, Ordering};
++use std::io;
++
++use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, UdpSocket, lookup_host};
++
++static MARK: AtomicU32 = AtomicU32::new(0);
++
++/// Set the mark applied to every socket created through this module afterwards (0 = none).
++pub fn set_socket_mark(mark: u32) {
++    MARK.store(mark, Ordering::Relaxed);
++}
++
++/// The currently configured socket mark (0 = none).
++pub fn socket_mark() -> u32 {
++    MARK.load(Ordering::Relaxed)
++}
++
++#[cfg(target_os = "linux")]
++fn apply<S: std::os::fd::AsRawFd>(sock: &S) -> io::Result<()> {
++    let mark = socket_mark();
++    if mark == 0 {
++        return Ok(());
++    }
++    // SAFETY: valid fd, pointer/len describe a live u32.
++    let rc = unsafe {
++        libc::setsockopt(
++            sock.as_raw_fd(),
++            libc::SOL_SOCKET,
++            libc::SO_MARK,
++            (&raw const mark).cast(),
++            core::mem::size_of::<u32>() as libc::socklen_t,
++        )
++    };
++    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
++}
++
++#[cfg(not(target_os = "linux"))]
++fn apply<S>(_sock: &S) -> io::Result<()> {
++    Ok(())
++}
++
++/// Like [`TcpStream::connect`], but marks the socket before connecting.
++pub async fn tcp_connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
++    let mut last_err = None;
++    for addr in lookup_host(addr).await? {
++        let sock = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
++        apply(&sock)?;
++        match sock.connect(addr).await {
++            Ok(stream) => return Ok(stream),
++            Err(e) => last_err = Some(e),
++        }
++    }
++    Err(last_err.unwrap_or_else(|| {
++        io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any address")
++    }))
++}
++
++/// Like [`UdpSocket::bind`], but marks the socket.
++pub async fn udp_bind(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
++    let sock = UdpSocket::bind(addr).await?;
++    apply(&sock)?;
++    Ok(sock)
++}
 diff --git a/src/config/mod.rs b/src/config/mod.rs
 index 522309f..aa92ce3 100644
 --- a/src/config/mod.rs
@@ -1201,5 +1686,5 @@ index 4a2f7b7..fcfc6c0 100644
 +    }
 +}
 -- 
-2.56.1
+2.43.0
 
