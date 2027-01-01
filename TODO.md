@@ -64,5 +64,5 @@
 
 ## 6. 收尾
 
-- [ ] `router-targets` 合并到 `main`。
+- [x] `router-targets` 合并到 `main`（2027-01-01）。
 - [ ] README 更新实测情况：r11 已在真实的 MT7986A 和官方 OpenWrt 25.12.7 x86-64 上运行，两边都开着 PassWall2，IPv6 直连，局域网互通。
