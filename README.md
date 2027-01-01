@@ -258,6 +258,8 @@ BIN=/目录 lab/owrt-pkg.sh 24.10.7 /tmp/new/24.10         # BIN 里要有 heads
 
 ## 已知限制和后续
 
+待办和已知问题见 [TODO.md](TODO.md)。
+
 - 不支持：MagicDNS、出口节点、Tailscale SSH、Taildrop、自动换 key（这个节点要在控制台关掉 key 过期）、端口映射（UPnP/NAT-PMP/PCP）、netcheck（多区域 STUN 判断硬 NAT）。
 - 卸载包不会删除 init 脚本生成的 SNAT、DNS 和直连端口规则文件，卸载前先在 LuCI 关闭"启用"，或手动删掉这几个文件再重载防火墙。
 - 包过滤没有连接状态跟踪：回程流量也需要 ACL 放行（31.1 本来就是 `NoStatefulFiltering=true`）。
