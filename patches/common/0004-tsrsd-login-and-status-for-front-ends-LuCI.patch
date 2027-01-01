@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ad3901bead715620af77c3f7e76bc8218b74af65 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Tue, 29 Dec 2026 05:15:18 +0000
-Subject: [PATCH] tsrsd: login and status for front ends (LuCI)
+Subject: [PATCH 4/8] tsrsd: login and status for front ends (LuCI)
 
 (Merges the former patches 0013-0016.)
 
@@ -39,16 +39,25 @@ with the default signal action and left the status file of a dead process behind
 
 The "not authorized; visit the URL" warning is logged once and when the link changes, not every 5 s.
 
+skipped_routes (r12): peer routes left out because they overlap a local subnet, each with that
+subnet and its interface (none: a subnet this node advertises), for the LuCI overview.
+
+tsrsd --version (r12): the package release the binary was built for. build.rs takes it from
+TSRSD_RELEASE (build.sh sets it from openwrt/tsrsd/Makefile, default "dev") and keeps
+"tsrsd-release:<release>" in the binary, which pack-common.sh and the Makefile check for.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  Cargo.lock                              |   2 +
  crates/ts_runtime/src/control_runner.rs |  16 +-
  crates/ts_runtime/src/lib.rs            |   1 +
  crates/tsrsd/Cargo.toml                 |   2 +
- crates/tsrsd/src/main.rs                | 278 ++++++++++++++++++++++--
- crates/tsrsd/src/status.rs              | 194 +++++++++++++++++
+ crates/tsrsd/build.rs                   |   7 +
+ crates/tsrsd/src/main.rs                | 299 ++++++++++++++++++++++--
+ crates/tsrsd/src/status.rs              | 205 ++++++++++++++++
  src/lib.rs                              |  11 +
- 7 files changed, 489 insertions(+), 15 deletions(-)
+ 8 files changed, 528 insertions(+), 15 deletions(-)
+ create mode 100644 crates/tsrsd/build.rs
  create mode 100644 crates/tsrsd/src/status.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -135,8 +144,21 @@ index bc55cec..921fc27 100644
 +serde.workspace = true
 +serde_json.workspace = true
  tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+diff --git a/crates/tsrsd/build.rs b/crates/tsrsd/build.rs
+new file mode 100644
+index 0000000..ed1cd0e
+--- /dev/null
++++ b/crates/tsrsd/build.rs
+@@ -0,0 +1,7 @@
++// The package release tsrsd is built for (build.sh sets it from openwrt/tsrsd/Makefile), kept in
++// the binary as "tsrsd-release:<release>" so packaging can refuse a binary from another release.
++fn main() {
++    println!("cargo:rerun-if-env-changed=TSRSD_RELEASE");
++    let v = std::env::var("TSRSD_RELEASE").unwrap_or_else(|_| "dev".into());
++    println!("cargo:rustc-env=TSRSD_RELEASE={v}");
++}
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index 172a8cc..da9a983 100644
+index 86eab43..4c45287 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
 @@ -7,6 +7,7 @@
@@ -147,7 +169,7 @@ index 172a8cc..da9a983 100644
  mod tun;
  
  use std::{
-@@ -19,7 +20,8 @@ use std::{
+@@ -19,15 +20,20 @@ use std::{
  };
  
  use ipnet::IpNet;
@@ -157,7 +179,9 @@ index 172a8cc..da9a983 100644
  use tokio::signal::unix::{SignalKind, signal};
  
  const USAGE: &str = "\
-@@ -28,6 +30,9 @@ usage: tsrsd --state FILE [options]
+ usage: tsrsd --state FILE [options]
++       tsrsd --version
+ 
    --state FILE              key/state file (created if missing)
    --control-url URL         control server (default: Tailscale SaaS)
    --auth-key KEY            auth key (or env TS_AUTH_KEY)
@@ -167,7 +191,7 @@ index 172a8cc..da9a983 100644
    --hostname NAME           requested hostname
    --tun NAME                TUN interface name (default: tailscale0)
    --mtu N                   TUN MTU (default: 1280)
-@@ -50,6 +55,8 @@ struct Args {
+@@ -50,6 +56,8 @@ struct Args {
      state: PathBuf,
      control_url: Option<url::Url>,
      auth_key: Option<String>,
@@ -176,7 +200,7 @@ index 172a8cc..da9a983 100644
      hostname: Option<String>,
      tun: String,
      mtu: u32,
-@@ -69,6 +76,8 @@ fn parse_args() -> Result<Args, String> {
+@@ -69,6 +77,8 @@ fn parse_args() -> Result<Args, String> {
          state: PathBuf::new(),
          control_url: None,
          auth_key: std::env::var("TS_AUTH_KEY").ok().filter(|s| !s.is_empty()),
@@ -185,7 +209,7 @@ index 172a8cc..da9a983 100644
          hostname: None,
          tun: "tailscale0".into(),
          mtu: 1280,
-@@ -90,6 +99,8 @@ fn parse_args() -> Result<Args, String> {
+@@ -90,6 +100,8 @@ fn parse_args() -> Result<Args, String> {
                  a.control_url = Some(val("--control-url")?.parse().map_err(|e| format!("--control-url: {e}"))?)
              }
              "--auth-key" => a.auth_key = Some(val("--auth-key")?),
@@ -194,7 +218,34 @@ index 172a8cc..da9a983 100644
              "--hostname" => a.hostname = Some(val("--hostname")?),
              "--tun" => a.tun = val("--tun")?,
              "--mtu" => a.mtu = val("--mtu")?.parse().map_err(|e| format!("--mtu: {e}"))?,
-@@ -232,6 +243,10 @@ fn main() {
+@@ -184,7 +196,17 @@ fn family(net: &IpNet) -> &'static str {
+     if matches!(net, IpNet::V4(_)) { "-4" } else { "-6" }
+ }
+ 
++/// Package release this binary was built for (see build.rs).
++const RELEASE: &str = env!("TSRSD_RELEASE");
++/// `pack-common.sh` and the OpenWrt Makefile look for this string in the binary.
++#[used]
++static RELEASE_MARK: &str = concat!("tsrsd-release:", env!("TSRSD_RELEASE"));
++
+ fn main() {
++    if std::env::args().nth(1).as_deref() == Some("--version") {
++        println!("tsrsd {RELEASE}");
++        return;
++    }
+     // procd/logd and log files don't render ANSI colours.
+     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
+     tracing_subscriber::fmt()
+@@ -207,6 +229,8 @@ fn main() {
+         }
+     };
+ 
++    tracing::info!(release = RELEASE, "tsrsd starting");
++
+     let rt = if args.threads == 1 {
+         tokio::runtime::Builder::new_current_thread().enable_all().build()
+     } else {
+@@ -232,6 +256,10 @@ fn main() {
  
  async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      ts_util::sockmark::set_socket_mark(args.fwmark);
@@ -205,7 +256,7 @@ index 172a8cc..da9a983 100644
      let mut config = Config::default_with_key_file(&args.state).await?;
      if let Some(u) = &args.control_url {
          config.control_server_url = u.clone();
-@@ -249,21 +264,65 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -249,21 +277,65 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      config.keepalive_subnet_routers = args.keepalive;
      config.udp_port = args.port;
  
@@ -282,25 +333,33 @@ index 172a8cc..da9a983 100644
  
      let tun = Arc::new(tun::Tun::open(&args.tun)?);
      let ifname = tun.name().to_owned();
-@@ -323,6 +382,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-         let own = args.advertise.clone();
-         let poll = Duration::from_secs(args.route_poll.max(1));
-         let table = table.clone();
+@@ -326,6 +398,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+         // With policy rules the main table is consulted first, so a local host address (/32,
+         // /128: no route in main, only in the local table) can't be shadowed by a peer subnet.
+         let policy = table != "main" && table != "254";
 +        let reporter = reporter.clone();
          Some(tokio::spawn(async move {
              let mut installed: BTreeSet<IpNet> = BTreeSet::new();
-             loop {
-@@ -352,6 +412,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+             let mut skipped_before: Vec<Skipped> = vec![];
+@@ -369,6 +442,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                              ip(&[family(r), "route", "del", &r.to_string(), "dev", &ifname, "table", &table]);
                          }
                          installed = want;
 +                        reporter.update(|s| {
-+                            s.peer_routes = installed.iter().map(ToString::to_string).collect()
++                            s.peer_routes = installed.iter().map(ToString::to_string).collect();
++                            s.skipped_routes = skipped
++                                .iter()
++                                .map(|k| status::SkippedRoute {
++                                    route: k.route.to_string(),
++                                    overlaps: k.overlaps.to_string(),
++                                    dev: k.dev.clone(),
++                                })
++                                .collect();
 +                        });
                      }
                      Err(e) => tracing::warn!(error = %e, "querying peer routes"),
                  }
-@@ -362,8 +425,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -379,8 +463,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          None
      };
  
@@ -316,7 +375,7 @@ index 172a8cc..da9a983 100644
      tokio::select! {
          _ = term.recv() => tracing::info!("SIGTERM"),
          _ = int.recv() => tracing::info!("SIGINT"),
-@@ -371,6 +439,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -388,6 +477,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          _ = down => tracing::error!("tun writer stopped"),
      }
  
@@ -326,7 +385,7 @@ index 172a8cc..da9a983 100644
      if let Some(r) = routes {
          r.abort();
      }
-@@ -382,6 +453,185 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -399,6 +491,185 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      Ok(())
  }
  
@@ -509,15 +568,15 @@ index 172a8cc..da9a983 100644
 +    }
 +}
 +
- /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
- fn local_subnets() -> Vec<IpNet> {
-     let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
+ /// A peer route that isn't installed, and why: it overlaps `overlaps`, a subnet on local
+ /// interface `dev` (`None`: a subnet this node advertises itself).
+ #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 diff --git a/crates/tsrsd/src/status.rs b/crates/tsrsd/src/status.rs
 new file mode 100644
-index 0000000..a4edaf7
+index 0000000..cdeaf12
 --- /dev/null
 +++ b/crates/tsrsd/src/status.rs
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,205 @@
 +//! Machine-readable status for front ends (LuCI): a small JSON file, rewritten atomically
 +//! whenever something changes. tsrsd has no local API; this is the only status interface.
 +
@@ -574,6 +633,8 @@ index 0000000..a4edaf7
 +    pub approved: Vec<String>,
 +    /// Peer subnet routes currently installed in the kernel.
 +    pub peer_routes: Vec<String>,
++    /// Peer subnet routes not installed because they overlap a local subnet.
++    pub skipped_routes: Vec<SkippedRoute>,
 +    /// When this tsrsd process started, unix seconds.
 +    pub started: i64,
 +    /// When the control server was last heard from (once logged in), unix seconds.
@@ -581,6 +642,15 @@ index 0000000..a4edaf7
 +    /// When this file was last written, unix seconds. Rewritten at least every
 +    /// [`HEARTBEAT_SECS`] while tsrsd runs, so an older file means tsrsd is stuck.
 +    pub updated: i64,
++}
++
++/// A peer route tsrsd doesn't install: it overlaps `overlaps`, a subnet on local interface `dev`
++/// (`None`: one this node advertises itself).
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
++pub struct SkippedRoute {
++    pub route: String,
++    pub overlaps: String,
++    pub dev: Option<String>,
 +}
 +
 +/// The status file is rewritten at least this often.

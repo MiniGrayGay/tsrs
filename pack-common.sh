@@ -26,10 +26,10 @@ stage_tsrsd() { # <arch>: fill $I and $A
 	PKG=$HERE/openwrt/tsrsd
 	[ -f "$PKG/prebuilt/tsrsd-$1" ] || { echo "no prebuilt/tsrsd-$1, run ./build.sh $1 first" >&2; exit 1; }
 	install -Dm755 "$PKG/prebuilt/tsrsd-$1"           "$I/usr/sbin/tsrsd"
-	# The init script and the binary belong together; an older one doesn't know all the options.
-	for o in --tcp-fwmark --passwall2 --status-file; do
-		grep -qF -e "$o" "$I/usr/sbin/tsrsd" || { echo "prebuilt/tsrsd-$1 is too old (no $o), run ./build.sh $1" >&2; exit 1; }
-	done
+	# The binary must be the build for this release (build.sh marks it), not one left over.
+	rel=$(pkg_version "$PKG")
+	grep -qF -e "tsrsd-release:$rel" "$I/usr/sbin/tsrsd" || {
+		echo "prebuilt/tsrsd-$1 isn't the $rel build (tsrsd --version tells which), run ./build.sh $1" >&2; exit 1; }
 	install -Dm755 "$PKG/files/tsrsd.init"            "$I/etc/init.d/tsrsd"
 	install -Dm755 "$PKG/files/tsrsd-login"           "$I/usr/libexec/tsrsd-login"
 	install -Dm755 "$PKG/files/tsrsd-relogin"         "$I/usr/libexec/tsrsd-relogin"

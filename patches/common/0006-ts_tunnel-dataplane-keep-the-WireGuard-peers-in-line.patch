@@ -1,0 +1,409 @@
+From 34e5f13ffbd979d8e25c23a9589ea2ef83c7e72a Mon Sep 17 00:00:00 2001
+From: tsrsd <tsrsd@localhost>
+Date: Fri, 1 Jan 2027 09:57:42 +0000
+Subject: [PATCH 6/8] ts_tunnel, dataplane: keep the WireGuard peers in line
+ with the peer table
+
+A node added while tsrsd ran could stay unknown to WireGuard: its handshakes failed with
+"ts_tunnel::endpoint: no peer id stored for peer's key" (disco and path discovery fine) until
+tsrsd restarted. Seen on the AX6000 (r2) for 7 minutes when the x86 router joined.
+
+Two upstream paths leave WireGuard behind the kv peer table:
+- DataplaneActor applied only each PeerState's upserts, then deletions. A supervised restart
+  starts with an empty endpoint and only gets the retained last PeerState, a delta.
+- Endpoint::upsert_peer panicked ("nodekey collision") when the node key still belonged to
+  another PeerId (node deleted and back under a new id, the new one first), and on a key
+  change ignored add_peer's false, leaving the key with no peer; IdMap::remove_peer then
+  removed the key whoever had it, or panicked without one.
+
+Self-heal instead of hunting the exact cause:
+- On every PeerState, sync_wireguard makes the endpoint exactly the kv store's Peers (drop
+  extra ids, add missing ones, re-add ones whose key changed or doesn't look up). A sync that
+  changes more than the update asked for logs a WARN "WireGuard peers were out of step".
+- ts_tunnel: a key belongs to one peer. upsert_peer moves it (removing the old peer) instead
+  of panicking, remove_peer only drops that peer's own keys. Endpoint::peers() lists them.
+
+Tests: the two ts_tunnel cases fail on upstream (panic, lost key) and pass now; handshakes
+complete afterwards. sync_wireguard: add, delete, new key, same key under a new id, drift.
+---
+ crates/net/protocol/ts_tunnel/src/endpoint.rs |  98 +++++++++--
+ crates/net/protocol/ts_tunnel/src/ids.rs      |  24 ++-
+ crates/ts_runtime/src/dataplane.rs            | 153 ++++++++++++++++--
+ 3 files changed, 227 insertions(+), 48 deletions(-)
+
+diff --git a/crates/net/protocol/ts_tunnel/src/endpoint.rs b/crates/net/protocol/ts_tunnel/src/endpoint.rs
+index d32241d..5dec809 100644
+--- a/crates/net/protocol/ts_tunnel/src/endpoint.rs
++++ b/crates/net/protocol/ts_tunnel/src/endpoint.rs
+@@ -344,26 +344,25 @@ impl Endpoint {
+     ///
+     /// Returns the old [`PeerConfig`] if there was one.
+     ///
+-    /// # Panics
+-    ///
+-    /// If the [`NodePublicKey`] in the new [`PeerConfig`] collides with an existing key
+-    /// for a different [`PeerId`].
++    /// tsrsd: if another [`PeerId`] still has the [`NodePublicKey`] (a node that came back under
++    /// a new ID before the old one was deleted), that peer is removed: a key belongs to one peer.
++    /// Upstream panicked ("nodekey collision") in this case, and for a changed key silently left
++    /// the key without a peer, so handshakes from it failed ("no peer id stored for peer's key").
+     pub fn upsert_peer(&mut self, mut cfg: PeerConfig) -> Option<PeerConfig> {
++        if let Some(other) = self.state.ids.get_by_nodekey(&cfg.key)
++            && other != cfg.id
++        {
++            tracing::warn!(key = %cfg.key, ?other, new = ?cfg.id, "node key moved to another peer id, removing the old peer");
++            self.remove_peer(other);
++        }
++        self.state.ids.set_key(cfg.id, &cfg.key);
++
+         match self.peers.get_mut(&cfg.id) {
+             Some(peer) => {
+-                if peer.config.key != cfg.key {
+-                    self.state.ids.remove_peer(&peer.config.key);
+-                    self.state.ids.add_peer(cfg.id, &cfg.key);
+-                }
+-
+                 core::mem::swap(&mut peer.config, &mut cfg);
+                 Some(cfg)
+             }
+             None => {
+-                if !self.state.ids.add_peer(cfg.id, &cfg.key) {
+-                    panic!("nodekey collision");
+-                }
+-
+                 self.peers.insert(cfg.id, Peer::from(cfg));
+                 None
+             }
+@@ -374,16 +373,22 @@ impl Endpoint {
+     ///
+     /// Returns whether the peer in question existed.
+     pub fn remove_peer(&mut self, peer: PeerId) -> bool {
++        // tsrsd: only this peer's keys (upstream removed the key whoever had it, or panicked).
++        self.state.ids.forget(peer);
+         match self.peers.remove(&peer) {
+             None => false,
+             Some(mut peer) => {
+                 peer.shutdown();
+-                self.state.ids.remove_peer(&peer.config.key);
+                 true
+             }
+         }
+     }
+ 
++    /// tsrsd: all peers with their keys.
++    pub fn peers(&self) -> impl Iterator<Item = (PeerId, NodePublicKey)> + '_ {
++        self.peers.iter().map(|(id, p)| (*id, p.config.key))
++    }
++
+     /// Send packets to peers.
+     pub fn send(
+         &mut self,
+@@ -736,11 +741,11 @@ mod tests {
+             to_local: &mut Vec<PacketMut>,
+             to_peer: &mut Vec<PacketMut>,
+         ) {
+-            let id = PeerId(1);
++            // tsrsd: the one peer whichever id it has (not always PeerId(1)).
+             let mut acts = receiver.recv(now, std::mem::take(packets));
+             match acts.to_peers.len() {
+                 0 => (),
+-                1 => to_peer.extend(acts.to_peers.remove(&id).unwrap()),
++                1 => to_peer.extend(acts.to_peers.drain().next().unwrap().1),
+                 _ => panic!(
+                     "got packets for {} peers, expected 1 or 0",
+                     acts.to_peers.len()
+@@ -748,7 +753,7 @@ mod tests {
+             }
+             match acts.to_local.len() {
+                 0 => (),
+-                1 => to_local.extend(acts.to_local.remove(&id).unwrap()),
++                1 => to_local.extend(acts.to_local.drain().next().unwrap().1),
+                 _ => panic!(
+                     "got packets from {} peers, expected 0 or 1",
+                     acts.to_local.len()
+@@ -1007,6 +1012,65 @@ mod tests {
+         assert_no_packets(&p.received_at_b);
+     }
+ 
++    /// tsrsd: B learns that A's node key now belongs to another peer id (A deleted and added
++    /// again with the same key, the new id before the old one is gone). Upstream panicked with
++    /// "nodekey collision"; now the key moves, the old id is dropped and A's handshake works.
++    #[test]
++    fn test_node_key_moves_to_new_peer_id() {
++        use PacketMatcher::*;
++
++        let mut p = EndpointPair::new();
++        let t = TestClock::new();
++        let key_a = p.a.state.my_key.public;
++        let psk = p.b.peers[&PeerId(1)].config.psk;
++
++        assert!(p.b.upsert_peer(PeerConfig::new(PeerId(2), key_a, psk)).is_none());
++        assert_eq!(p.b.peer_id(key_a), Some(PeerId(2)));
++        assert_eq!(p.b.peers().collect::<Vec<_>>(), vec![(PeerId(2), key_a)]);
++        // Deleting the old id later must not take the key away from the new one.
++        assert!(!p.b.remove_peer(PeerId(1)));
++        assert_eq!(p.b.peer_id(key_a), Some(PeerId(2)));
++
++        p.send_from_a(t.at(0), [packet(1)]);
++        p.assert_a_to_b([HandshakeInitiation]);
++        p.recv_at_b(t.at(1));
++        p.assert_b_to_a([HandshakeResponse]);
++        p.recv_at_a(t.at(2));
++        p.assert_a_to_b([TransportData]);
++        p.recv_at_b(t.at(3));
++        p.assert_received_at_b([packet(1)]);
++    }
++
++    /// tsrsd: a peer's key changes to one another peer id still holds. Upstream ignored the
++    /// failed insert, so the new key had no peer ("no peer id stored for peer's key").
++    #[test]
++    fn test_key_change_to_key_held_by_other_id() {
++        use PacketMatcher::*;
++
++        let mut p = EndpointPair::new();
++        let t = TestClock::new();
++        let key_a = p.a.state.my_key.public;
++        let psk = p.b.peers[&PeerId(1)].config.psk;
++        let other = NodeKeyPair::random().public;
++
++        // B: id 1 gets some other key, id 7 gets A's key, then id 1 is told A's key again.
++        p.b.upsert_peer(PeerConfig::new(PeerId(1), other, psk));
++        p.b.upsert_peer(PeerConfig::new(PeerId(7), key_a, psk));
++        p.b.upsert_peer(PeerConfig::new(PeerId(1), key_a, psk));
++        assert_eq!(p.b.peer_id(key_a), Some(PeerId(1)));
++        assert_eq!(p.b.peer_id(other), None);
++        assert_eq!(p.b.peers().collect::<Vec<_>>(), vec![(PeerId(1), key_a)]);
++
++        p.send_from_a(t.at(0), [packet(1)]);
++        p.assert_a_to_b([HandshakeInitiation]);
++        p.recv_at_b(t.at(1));
++        p.assert_b_to_a([HandshakeResponse]);
++        p.recv_at_a(t.at(2));
++        p.assert_a_to_b([TransportData]);
++        p.recv_at_b(t.at(3));
++        p.assert_received_at_b([packet(1)]);
++    }
++
+     #[test]
+     fn test_handshake_timeout() {
+         use PacketMatcher::*;
+diff --git a/crates/net/protocol/ts_tunnel/src/ids.rs b/crates/net/protocol/ts_tunnel/src/ids.rs
+index c72bf47..e35d7cc 100644
+--- a/crates/net/protocol/ts_tunnel/src/ids.rs
++++ b/crates/net/protocol/ts_tunnel/src/ids.rs
+@@ -28,23 +28,17 @@ impl IdMap {
+         self.sessions.lock().unwrap().get(key).copied()
+     }
+ 
+-    /// Add a peer handle for communicating with the given peer pubkey.
+-    ///
+-    /// Returns `false` if a peer already exists for the key.
+-    pub fn add_peer(&mut self, id: PeerId, key: &NodePublicKey) -> bool {
+-        if self.node_keys.contains_key(key) {
+-            return false;
+-        }
+-
+-        self.node_keys.insert(*key, id);
+-        true
++    /// tsrsd: make `key` the one key of `id`. Drops every other key pointing to `id` and hands
++    /// `key` over from any other peer that had it. Returns that other peer, if any.
++    pub fn set_key(&mut self, id: PeerId, key: &NodePublicKey) -> Option<PeerId> {
++        self.node_keys.retain(|_, v| *v != id);
++        self.node_keys.insert(*key, id).filter(|&other| other != id)
+     }
+ 
+-    /// Delete the peer handle for the given key.
+-    ///
+-    /// Panics if there is no peer currently using that key.
+-    pub fn remove_peer(&mut self, key: &NodePublicKey) {
+-        self.node_keys.remove(key).unwrap();
++    /// tsrsd: drop every key pointing to `id` (upstream's `remove_peer(key)` panicked without one
++    /// and removed the key whoever had it).
++    pub fn forget(&mut self, id: PeerId) {
++        self.node_keys.retain(|_, v| *v != id);
+     }
+ 
+     /// Allocate a new session ID for communication with the given peer.
+diff --git a/crates/ts_runtime/src/dataplane.rs b/crates/ts_runtime/src/dataplane.rs
+index 1c42d30..46a4c66 100644
+--- a/crates/ts_runtime/src/dataplane.rs
++++ b/crates/ts_runtime/src/dataplane.rs
+@@ -1,4 +1,5 @@
+ use std::{
++    collections::BTreeMap,
+     fmt::{Debug, Formatter},
+     sync::Arc,
+ };
+@@ -12,6 +13,7 @@ use ts_dataplane::async_tokio::{
+     ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
+ };
+ use ts_disco_protocol::{Packet, Plaintext};
++use ts_keys::NodePublicKey;
+ use ts_packet::PacketMut;
+ use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
+ use ts_util::fmt::{AsHexExt, HexCase};
+@@ -316,26 +318,145 @@ impl Message<Arc<PeerState>> for DataplaneActor {
+     type Reply = ();
+ 
+     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+-        {
++        // tsrsd: bring WireGuard in line with the whole peer table, not just this update's
++        // upserts and deletions (see `sync_wireguard`). A restarted actor gets the retained
++        // last update on subscribing, so this also refills its new, empty endpoint.
++        let want: BTreeMap<ts_tunnel::PeerId, NodePublicKey> = {
++            let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
++            txn.Peers
++                .iter()
++                .map(|(id, node)| (ts_tunnel::PeerId(id.0), node.node_key))
++                .collect()
++        };
++        let (set, removed) = {
+             let mut dp = self.dataplane.inner().await;
+-            let wg = &mut dp.wireguard;
+-            let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
+-
+-            for &upsert in &msg.upserts {
+-                peers.with(&upsert, |node| {
+-                    wg.upsert_peer(ts_tunnel::PeerConfig::new(
+-                        ts_tunnel::PeerId(upsert.0),
+-                        node.node_key,
+-                        [0u8; 32],
+-                    ));
+-                });
+-            }
++            sync_wireguard(&mut dp.wireguard, &want)
++        };
+ 
+-            for delete in &msg.deletions {
+-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
+-            }
++        // Changes the update didn't ask for mean WireGuard had drifted from the peer table.
++        let added: Vec<u32> = set
++            .iter()
++            .filter(|id| !msg.upserts.contains(&ts_transport::PeerId(id.0)))
++            .map(|id| id.0)
++            .collect();
++        let dropped: Vec<u32> = removed
++            .iter()
++            .filter(|id| !msg.deletions.contains(&ts_transport::PeerId(id.0)))
++            .map(|id| id.0)
++            .collect();
++        if !added.is_empty() || !dropped.is_empty() {
++            tracing::warn!(
++                ?added,
++                removed = ?dropped,
++                peers = want.len(),
++                "WireGuard peers were out of step with the peer list; repaired"
++            );
+         }
+ 
+         tracing::trace!("applied new peer state");
+     }
+ }
++
++/// tsrsd: make the WireGuard peers exactly `want` (every peer in the kv store, by id and node
++/// key): drop the ones that aren't there, (re)add missing ones and ones whose key changed or
++/// can't be looked up. Returns the ids it (re)added and the ids it dropped.
++///
++/// Upstream applied each update's upserts and then its deletions. That can leave WireGuard
++/// behind the peer table: a restarted DataplaneActor starts with an empty endpoint and only gets
++/// the last (retained) update, and a node key that moves to a new node id made `upsert_peer`
++/// panic or left the key without a peer. Handshakes from such a peer then fail ("no peer id
++/// stored for peer's key") until tsrsd restarts.
++fn sync_wireguard(
++    wg: &mut ts_tunnel::Endpoint,
++    want: &BTreeMap<ts_tunnel::PeerId, NodePublicKey>,
++) -> (Vec<ts_tunnel::PeerId>, Vec<ts_tunnel::PeerId>) {
++    let mut removed = vec![];
++    let have: Vec<_> = wg.peers().collect();
++    for (id, key) in have {
++        if want.get(&id) != Some(&key) || wg.peer_id(key) != Some(id) {
++            wg.remove_peer(id);
++            if !want.contains_key(&id) {
++                removed.push(id);
++            }
++        }
++    }
++    removed.sort();
++
++    let mut set = vec![];
++    for (&id, &key) in want {
++        if wg.peer_key(id) != Some(key) {
++            wg.upsert_peer(ts_tunnel::PeerConfig::new(id, key, [0u8; 32]));
++            set.push(id);
++        }
++    }
++    (set, removed)
++}
++
++#[cfg(test)]
++mod tests {
++    use ts_keys::NodeKeyPair;
++    use ts_tunnel::{Endpoint, PeerConfig, PeerId};
++
++    use super::*;
++
++    fn key() -> NodePublicKey {
++        NodeKeyPair::random().public
++    }
++
++    /// Every wanted peer is in the endpoint, each key finds its peer, and nothing else is there.
++    fn assert_synced(wg: &Endpoint, want: &BTreeMap<PeerId, NodePublicKey>) {
++        let mut have: Vec<_> = wg.peers().collect();
++        have.sort();
++        assert_eq!(have, want.iter().map(|(i, k)| (*i, *k)).collect::<Vec<_>>());
++        for (id, key) in want {
++            assert_eq!(wg.peer_id(*key), Some(*id));
++        }
++    }
++
++    #[test]
++    fn sync_follows_the_peer_table() {
++        let mut wg = Endpoint::new(NodeKeyPair::random());
++        let (a, b, c) = (key(), key(), key());
++
++        // Start (or restart with an empty endpoint): everything is added.
++        let mut want = BTreeMap::from([(PeerId(0), a), (PeerId(1), b)]);
++        assert_eq!(sync_wireguard(&mut wg, &want), (vec![PeerId(0), PeerId(1)], vec![]));
++        assert_synced(&wg, &want);
++        // Nothing changed: nothing to do.
++        assert_eq!(sync_wireguard(&mut wg, &want), (vec![], vec![]));
++
++        // A new node joins, an old one is deleted.
++        want.remove(&PeerId(0));
++        want.insert(PeerId(2), c);
++        assert_eq!(sync_wireguard(&mut wg, &want), (vec![PeerId(2)], vec![PeerId(0)]));
++        assert_synced(&wg, &want);
++
++        // Node 1 re-authenticates with a new key.
++        let b2 = key();
++        want.insert(PeerId(1), b2);
++        assert_eq!(sync_wireguard(&mut wg, &want), (vec![PeerId(1)], vec![]));
++        assert_synced(&wg, &want);
++        assert_eq!(wg.peer_id(b), None);
++
++        // Node 2 is deleted and comes back under a new id with the same key, in one update.
++        want.remove(&PeerId(2));
++        want.insert(PeerId(3), c);
++        assert_eq!(sync_wireguard(&mut wg, &want), (vec![PeerId(3)], vec![PeerId(2)]));
++        assert_synced(&wg, &want);
++    }
++
++    #[test]
++    fn sync_repairs_an_endpoint_that_drifted() {
++        let mut wg = Endpoint::new(NodeKeyPair::random());
++        let (a, b, stale) = (key(), key(), key());
++        let want = BTreeMap::from([(PeerId(0), a), (PeerId(1), b)]);
++
++        // Drift: a peer that is gone, peer 1 with an old key, peer 0 missing.
++        wg.upsert_peer(PeerConfig::new(PeerId(5), key(), [0u8; 32]));
++        wg.upsert_peer(PeerConfig::new(PeerId(1), stale, [0u8; 32]));
++        let (set, removed) = sync_wireguard(&mut wg, &want);
++        assert_eq!((set, removed), (vec![PeerId(0), PeerId(1)], vec![PeerId(5)]));
++        assert_synced(&wg, &want);
++        assert_eq!(wg.peer_id(stale), None);
++    }
++}
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 22d85b232ca952550f00d130121f6c0cdb78423e Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Fri, 25 Dec 2026 15:29:29 +0800
-Subject: [PATCH] ts_tunnel: use aws-lc-rs for session crypto
+Subject: [PATCH 5/8] ts_tunnel: use aws-lc-rs for session crypto
 
 Backport of upstream f5ddbb8 (#560) to ba4cd06 (chacha20poly1305 0.10). AWS-LC has NEON
 ChaCha20-Poly1305 for armv7 as well as aarch64, selected at run time; RustCrypto has none on armv7.

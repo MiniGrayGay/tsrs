@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 472f9dfc073c77b20fe28e22400d5441ad294de9 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Tue, 29 Dec 2026 05:15:56 +0000
-Subject: [PATCH] tsrsd: coexist with PassWall2 on the same router
+Subject: [PATCH 8/8] tsrsd: coexist with PassWall2 on the same router
 
 (Merges the former patches 0017-0019.)
 
@@ -68,7 +68,7 @@ index 511a89c..2812280 100644
              };
  
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index 09160da..2ed202e 100644
+index 9817343..aed75f8 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
 @@ -7,6 +7,7 @@
@@ -79,7 +79,7 @@ index 09160da..2ed202e 100644
  mod status;
  mod tun;
  
-@@ -38,6 +39,8 @@ usage: tsrsd --state FILE [options]
+@@ -39,6 +40,8 @@ usage: tsrsd --state FILE [options]
    --mtu N                   TUN MTU (default: 1280)
    --advertise-routes CIDRS  comma-separated subnets to advertise
    --accept-routes           install kernel routes for subnets advertised by peers
@@ -88,7 +88,7 @@ index 09160da..2ed202e 100644
    --route-poll SECS         how often to resync peer routes (default: 5)
    --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
    --queue-limit KB          memory limit for each packet queue (default: 1024, 0 = unlimited)
-@@ -45,7 +48,11 @@ usage: tsrsd --state FILE [options]
+@@ -46,7 +49,11 @@ usage: tsrsd --state FILE [options]
    --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
                              like tailscaled; 0 = random). Falls back to random if taken
    --fwmark MARK             SO_MARK for tsrsd's own underlay sockets (default: 0x80000, 0 = off);
@@ -101,7 +101,7 @@ index 09160da..2ed202e 100644
    --table N|main            routing table for tailnet routes (default: 52); like tailscaled,
                              policy rules make the main table win except for its default route.
                              'main' installs routes in the main table without policy rules
-@@ -63,9 +70,11 @@ struct Args {
+@@ -64,9 +71,11 @@ struct Args {
      mtu: u32,
      advertise: Vec<IpNet>,
      accept_routes: bool,
@@ -113,7 +113,7 @@ index 09160da..2ed202e 100644
      keepalive: bool,
      threads: usize,
      queue_limit: usize,
-@@ -85,9 +94,11 @@ fn parse_args() -> Result<Args, String> {
+@@ -86,9 +95,11 @@ fn parse_args() -> Result<Args, String> {
          mtu: 1280,
          advertise: vec![],
          accept_routes: false,
@@ -125,7 +125,7 @@ index 09160da..2ed202e 100644
          keepalive: true,
          threads: 1,
          queue_limit: 1024,
-@@ -114,6 +125,7 @@ fn parse_args() -> Result<Args, String> {
+@@ -115,6 +126,7 @@ fn parse_args() -> Result<Args, String> {
                  }
              }
              "--accept-routes" => a.accept_routes = true,
@@ -133,7 +133,7 @@ index 09160da..2ed202e 100644
              "--route-poll" => {
                  a.route_poll = val("--route-poll")?.parse().map_err(|e| format!("--route-poll: {e}"))?
              }
-@@ -128,14 +140,8 @@ fn parse_args() -> Result<Args, String> {
+@@ -129,14 +141,8 @@ fn parse_args() -> Result<Args, String> {
              "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
              "--queue-limit" => a.queue_limit = val("--queue-limit")?.parse().map_err(|e| format!("--queue-limit: {e}"))?,
              "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
@@ -150,7 +150,7 @@ index 09160da..2ed202e 100644
              "-h" | "--help" => return Err(String::new()),
              other => return Err(format!("unknown argument {other}")),
          }
-@@ -144,9 +150,30 @@ fn parse_args() -> Result<Args, String> {
+@@ -145,9 +151,30 @@ fn parse_args() -> Result<Args, String> {
      if a.state.as_os_str().is_empty() {
          return Err("--state is required".into());
      }
@@ -181,7 +181,7 @@ index 09160da..2ed202e 100644
  /// Run `ip ARGS...`, logging failures. Returns whether it succeeded.
  fn ip(args: &[&str]) -> bool {
      match Command::new("ip").args(args).output() {
-@@ -169,7 +196,7 @@ fn rules(add: bool, table: &str, fwmark: u32) {
+@@ -170,7 +197,7 @@ fn rules(add: bool, table: &str, fwmark: u32) {
          return;
      }
      let op = if add { "add" } else { "del" };
@@ -190,7 +190,7 @@ index 09160da..2ed202e 100644
      for fam in ["-4", "-6"] {
          // Remove leftovers from a previous run first so rules don't pile up.
          if add {
-@@ -247,6 +274,9 @@ fn main() {
+@@ -260,6 +287,9 @@ fn main() {
  
  async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      ts_util::sockmark::set_socket_mark(args.fwmark);
@@ -200,7 +200,7 @@ index 09160da..2ed202e 100644
      tailscale::set_packet_queue_limit(args.queue_limit.saturating_mul(1024));
      // A new identity (no state yet) isn't registered until its login completes.
      if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
-@@ -384,6 +414,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -397,6 +427,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
  
      // Peer subnet routes -> kernel.
      let routes = if args.accept_routes {
@@ -208,7 +208,7 @@ index 09160da..2ed202e 100644
          let dev = dev.clone();
          let ifname = ifname.clone();
          let own = args.advertise.clone();
-@@ -419,6 +450,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -449,6 +480,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                              ip(&[family(r), "route", "del", &r.to_string(), "dev", &ifname, "table", &table]);
                          }
                          installed = want;
@@ -216,8 +216,8 @@ index 09160da..2ed202e 100644
 +                            direct.sync(&installed);
 +                        }
                          reporter.update(|s| {
-                             s.peer_routes = installed.iter().map(ToString::to_string).collect()
-                         });
+                             s.peer_routes = installed.iter().map(ToString::to_string).collect();
+                             s.skipped_routes = skipped
 diff --git a/crates/tsrsd/src/passwall2.rs b/crates/tsrsd/src/passwall2.rs
 new file mode 100644
 index 0000000..e32eb57

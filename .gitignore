@@ -1,1 +1,4 @@
 .testkey
+# Build output: binaries (build.sh) and packages (pack-*.sh) are not kept in git.
+/openwrt/tsrsd/prebuilt/
+/dist/

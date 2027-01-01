@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9ebfa7274b8a589141e63b17e669f46a34b20671 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Fri, 25 Dec 2026 15:30:55 +0800
-Subject: [PATCH] tsrsd: bound the packet queues (--queue-limit KB, default
+Subject: [PATCH 7/8] tsrsd: bound the packet queues (--queue-limit KB, default
  1024)
 
 The data plane's queues were unbounded, so memory grew under load, and without limit while a DERP
@@ -415,10 +415,10 @@ index 0000000..ac6d471
 +    }
 +}
 diff --git a/crates/ts_runtime/src/dataplane.rs b/crates/ts_runtime/src/dataplane.rs
-index 1c42d30..5a8ee27 100644
+index 46a4c66..7f16592 100644
 --- a/crates/ts_runtime/src/dataplane.rs
 +++ b/crates/ts_runtime/src/dataplane.rs
-@@ -106,13 +106,13 @@ impl kameo::Actor for DataplaneActor {
+@@ -108,13 +108,13 @@ impl kameo::Actor for DataplaneActor {
          let dataplane = Arc::new(dataplane);
  
          slf.attach_stream(
@@ -559,10 +559,10 @@ index f053b06..40e7e7c 100644
                              tracing::error!(parent: &span, "underlay receive channel closed");
                              break;
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index da9a983..09160da 100644
+index 4c45287..9817343 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -40,6 +40,7 @@ usage: tsrsd --state FILE [options]
+@@ -41,6 +41,7 @@ usage: tsrsd --state FILE [options]
    --accept-routes           install kernel routes for subnets advertised by peers
    --route-poll SECS         how often to resync peer routes (default: 5)
    --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
@@ -570,7 +570,7 @@ index da9a983..09160da 100644
    --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
    --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
                              like tailscaled; 0 = random). Falls back to random if taken
-@@ -67,6 +68,7 @@ struct Args {
+@@ -68,6 +69,7 @@ struct Args {
      fwmark: u32,
      keepalive: bool,
      threads: usize,
@@ -578,7 +578,7 @@ index da9a983..09160da 100644
      port: u16,
  }
  
-@@ -88,6 +90,7 @@ fn parse_args() -> Result<Args, String> {
+@@ -89,6 +91,7 @@ fn parse_args() -> Result<Args, String> {
          fwmark: 0x80000,
          keepalive: true,
          threads: 1,
@@ -586,7 +586,7 @@ index da9a983..09160da 100644
          port: 41641,
      };
  
-@@ -123,6 +126,7 @@ fn parse_args() -> Result<Args, String> {
+@@ -124,6 +127,7 @@ fn parse_args() -> Result<Args, String> {
              }
              "--no-keepalive" => a.keepalive = false,
              "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
@@ -594,7 +594,7 @@ index da9a983..09160da 100644
              "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
              "--fwmark" => {
                  let v = val("--fwmark")?;
-@@ -243,6 +247,7 @@ fn main() {
+@@ -256,6 +260,7 @@ fn main() {
  
  async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      ts_util::sockmark::set_socket_mark(args.fwmark);
@@ -602,7 +602,7 @@ index da9a983..09160da 100644
      // A new identity (no state yet) isn't registered until its login completes.
      if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
          status::mark_registered(&args.state, None);
-@@ -349,6 +354,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -362,6 +367,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          let mut batch = Vec::with_capacity(64);
          loop {
              batch.clear();

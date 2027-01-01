@@ -21,6 +21,8 @@
 | 25.12（官方 OpenWrt、ImmortalWrt） | apk | `dist/tsrsd-版本-架构.apk` | `dist/luci-app-tsrsd-版本-noarch.apk` |
 | 24.10（例如 MT798X-6.6-24.10） | ipk | `dist/24.10/tsrsd_版本_架构.ipk` | `dist/24.10/luci-app-tsrsd_版本_all.ipk` |
 
+`dist/` 是打包脚本的输出目录，不在 git 里（0.1.0-r12 起），包要自己编译打包，见“构建”。
+
 - MT7988 是 Cortex-A73，但 OpenWrt 把整个 filogic 都按 `cortex-a53` 编译，两者都是 ARMv8.0 指令集。程序里更新的指令（LSE 原子操作、SHA3）运行时检测到才用；A53 的勘误修正在 A73 上没有副作用。
 - x86-64 版不要求 AVX：加密部分运行时检测，在模拟的 Core 2（没有 AES-NI 和 AVX）上也能正常登录和传输。
 
@@ -29,18 +31,18 @@
 | 路径 | 内容 |
 |---|---|
 | `patches/` | 对 tailscale-rs 和 kameo 的补丁 |
-| `build.sh` | 从零拉源码、打补丁、交叉编译出静态 musl 程序，放到 `openwrt/tsrsd/prebuilt/` |
+| `build.sh` | 从零拉源码、打补丁、交叉编译出静态 musl 程序，放到 `openwrt/tsrsd/prebuilt/`（不在 git 里），程序里记下它属于哪个版本（`tsrsd --version`） |
 | `pack-luci-apk.sh`、`pack-luci-ipk.sh` | 打 `luci-app-tsrsd`（所有架构通用），分别是 25.12 的 apk 和 24.10 的 ipk。可以传一个 key 文件作为参数，打出输入框预填 key 的测试版，文件名带 `TESTKEY`，不要外传 |
 | `openwrt/luci-app-tsrsd/` | LuCI 界面，位置在"服务 → Tailscale (tsrsd)"，分三页：<br>• 概览：连接状态、节点名和 tailnet、地址、密钥过期时间、最近的错误；登录（auth key 或浏览器登录链接）；发布的子网是否已批准、收到的对端子网；启动、停止、重启；"换账号 / 重新登录…"<br>• 设置：基本 / 网络和直连 / 高级，没有登录相关的项<br>• 日志：最近 100–3000 行，可只看当前进程，自动刷新 |
 | `pack-apk.sh`、`pack-ipk.sh` | 不经过 OpenWrt 编译系统，直接打出 25.12 的 apk（要用 docker；未签名，安装时加 `--allow-untrusted`）和 24.10 的 ipk（只要 tar、gzip）。包里放什么、安装脚本是什么，都在 `pack-common.sh`，两种格式共用 |
 | `openwrt/tsrsd/` | OpenWrt/ImmortalWrt 包：Makefile、procd init 脚本、UCI 配置、用于建立 fw4 区域的 uci-defaults |
-| `dist/` | 已打好的旧版包（r1–r4，只有 aarch64）：`aarch64_cortex-a53`（filogic，31.1 用这个）、`aarch64_generic`（armsr，测试用）。新版自己编译打包，见“构建” |
-| `lab/` | 实验环境（netns 加 Headscale）和测试脚本；`lab/passwall2/` 是和 PassWall2 共存的测试；`lab/owrt-pkg.sh` 在真的 ImmortalWrt x86-64 系统里装、升级、卸载这几个包 |
+| `dist/` | 打包脚本的输出（不在 git 里）。r12 之前仓库里放过 r1–r4 的旧包，要的话在 git 历史里 |
+| `lab/` | 实验环境（netns 加 Headscale）和测试脚本；`lab/passwall2/` 是和 PassWall2 共存的测试；`lab/owrt-pkg.sh` 在真的 ImmortalWrt x86-64 系统里装、升级、卸载这几个包；`lab/peer-churn.sh` 测运行中节点加入、删除、换 key、同一个 key 换节点 ID，以及本机 /32 和对端子网 |
 | `android/` | 车机（GS5，Android 4.4.2，i.MX6）用的启停脚本 `tsrsd-car.sh` 和接入说明 `README-car.md` |
 
 ## 补丁分组
 
-一共 8 个，按用途合并（括号里是合并前的编号）：
+一共 9 个，按用途合并（括号里是合并前的编号）：
 
 | 目录 | 补丁 | 内容 |
 |---|---|---|
@@ -49,6 +51,7 @@
 | | 0003 | P2P 直连：空闲保活、路径探测修复、固定 UDP 端口、接收出错不停、换网后重新 STUN（0005、0010–0012，和 0006 里的探测修复） |
 | | 0004 | 登录和状态：状态文件、一次性 key 文件、注册标记、`disconnected`、停止时清理（0013–0016） |
 | | 0005 | 会话加密改用 aws-lc，armv7 和 aarch64 都有 NEON 实现（移植自上游 #560；基线升到 0.8.0 以后就删） |
+| | 0006 | WireGuard 节点表兜底（r12）：每次节点更新都让 WireGuard 和完整的节点列表对齐；同一个节点 key 换了节点 ID 时不再 panic，也不再丢 key。上游修了就删 |
 | `patches/router/`<br>只给 6.x 内核、内存小的路由器 | 0001 | 收发队列上限：`--queue-limit KB`，每个队列默认 1024，0 = 不限 |
 | | 0002 | 与 PassWall2 共存：`--tcp-fwmark`、`--passwall2`、FakeDNS 假地址、共用 UDP 端口（0017–0019） |
 | `patches/car/`<br>只给 i.MX6 车机（Android 4.4、内核 3.0） | 0001 | 内置 DNS、`getprop`、`/dev/tun`、busybox `ip`、`throw` 路由降级，带 `--dns`、`--ip-cmd`、`--resolve`（0006） |
@@ -76,6 +79,7 @@ router 和 car 都直接接在 common 后面，不能叠在一起用。改了补
 - 必须用 lld 链接：它会执行 rustc 为 aarch64 传入的 `--fix-cortex-a53-843419`（Cortex-A53 勘误修正）。zig 的链接器不支持这个参数。
 - 编译配置：`opt-level=z`（arm 为 3）、`lto`、`codegen-units=1`、`panic=unwind`。用 `unwind` 而不用 `abort`，是为了让单个 actor 的 panic 由框架接住并重启，而不是让整个进程退出；代价是压缩后多约 0.5 MB。
 - 放进固件编译：先跑 `build.sh`，把 `openwrt/tsrsd/`（连同 `prebuilt/`）放到 `package/` 下，在 menuconfig 里选 Network → VPN → tsrsd。24.10 和 25.12 的源码树都可以，target 选 `x86/64` 或任何 aarch64；kmod-tun 和 ip-full 会自动选上。LuCI 那个目录放到 `feeds/luci/applications/`。
+- 版本对不上就不打包（0.1.0-r12 起）：`build.sh` 从 `openwrt/tsrsd/Makefile` 读出版本（例如 `0.1.0-r12`），写进程序（`tsrsd --version`）。`pack-*.sh` 和固件编译时的 Makefile 都检查 `prebuilt/` 里的程序是不是这个版本，不是就报错停下。所以改了 `PKG_RELEASE` 要重新跑 `build.sh`。
 - 包里没有 32 位 arm：`prebuilt/tsrsd-arm` 是给车机编译的，需要带 NEON 的 Cortex-A9，也不认识 init 脚本传的参数。
 
 ## 在路由器上使用
@@ -227,6 +231,31 @@ OUT=/tmp/new ./pack-ipk.sh x86_64; OUT=/tmp/new ./pack-luci-ipk.sh
 BIN=/目录 lab/owrt-pkg.sh 24.10.7 /tmp/new/24.10         # BIN 里要有 headscale、tailscale、tailscaled
 ```
 
+### 节点变动和 /32（2027-01-01，`lab/peer-churn.sh`，r12 / LuCI r9）
+
+rA 跑 tsrsd，本机有 `10.216.0.254/32`（像 x86 软路由上的 `192.168.1.254/32`）和真正的本地子网 `10.60.0.0/24`；对端是 Go tailscaled 的 rB（`10.216.0.0/21`）、rC，和第二个 tsrsd rD（和 rC 同一个局域网 `10.50.0.0/24`）。Headscale 0.29.9，Go tailscaled 1.106.8。
+
+| 情况 | r11 | r12 |
+|---|---|---|
+| 启动：对端 `10.216.0.0/21` 和本机 /32 | 整条跳过，lanA 到 lanB 不通 | 装上，双向通 |
+| 真正的本地 /24 被对端发布 | 跳过 | 跳过，状态文件里有原因 |
+| 1. 运行中加入新节点 | 通 | 通 |
+| 2. 同一子网再来一个路由器 | 通 | 通 |
+| 3. 删掉旧节点，同一子网改走另一台 | 通 | 通 |
+| 4. 对端重新登录换 node key | 通 | 通 |
+| 5. 节点删掉后带着同一个 key、以新 ID 回来 | 通 | 通 |
+| 6. 同 5，但 rA 当时连不上控制服务器，重连后收到完整节点列表 | 数据面 panic（`nodekey collision`）停掉，tsrsd 进程还在，和对端不通 | 通；回来的那个节点发往 rA 的方向断约 45 秒，见“已知限制” |
+
+- 两个版本都没复现 `no peer id stored`。r12 全程没有出现需要兜底修正的情况（日志里没有 `out of step`）。
+- r12 用 debug 版和 build.sh 编出的正式版各跑了一遍，结果一样。
+- ts_tunnel 新加的两个测试（同一个 key 换到新 ID、换 key 撞上别的 ID 的 key）在上游代码上失败，打补丁后通过；整个 workspace 的单元测试：路由器版 738 个、车机版 734 个，全部通过。
+- 打包：ImmortalWrt 25.12.2 从 r11 升级到 r12 43/43，24.10.7 全新安装 33/33（`lab/owrt-pkg.sh`）。官方 OpenWrt 25.12.7 x86-64 SDK 里编 `package/tsrsd`：没有程序、放 r11 的程序都停在 Makefile 的检查，放 r12 的编出 `tsrsd-0.1.0-r12.apk`。
+- 没测：真实路由器、IPv6（测试机内核没有 IPv6）、车机（arm 版没编）、完整的固件编译。
+
+```sh
+BIN=/目录 lab/peer-churn.sh /path/to/tsrsd             # BIN 里要有 headscale、tailscale、tailscaled
+```
+
 ### 真实 tailnet（官方控制服务器，开发板上的隔离网络命名空间，2026-12-06）
 
 - 两种登录方式都通过：用 auth key（临时节点），以及用登录链接（`login.tailscale.com/a/...`）。从状态文件重启后不需要重新登录。
@@ -266,6 +295,7 @@ BIN=/目录 lab/owrt-pkg.sh 24.10.7 /tmp/new/24.10         # BIN 里要有 heads
 - 断网后恢复约 50 秒，Go 一般 10 到 20 秒。空闲保活已经解决了"空闲后首包慢"，但断网后重新探测的节奏还可以继续优化。
 - armv7 的 Rust 代码仍不用 NEON，但隧道数据的加解密已换成 aws-lc，运行时检测到 NEON 就启用；Cortex-A9 上的实际提速还没测。
 - 车机上还没实际跑过（见 `android/README-car.md` 末尾的待验证项）。
+- 删掉的节点带着同一个 node key 回来、而这台 tsrsd 当时连不上控制服务器时（`lab/peer-churn.sh` 第 6 种），那个节点发给这台的方向会断约 45 秒：它在旧节点 ID 上建的会话随旧 ID 一起删了，要等它重新握手。r11 在这种情况下数据面直接 panic，要重启 tsrsd。
 - 满载 RSS 约 23 MB 是加队列上限之前测的；路由器版现在有 `--queue-limit`，满载内存还没重新测。车机版的队列仍然没有上限。
 - apk 未签名；正式使用应放进你自己的固件编译，或者用你的 key 签名。
 - 上游 tailscale-rs 每月都有不兼容变更，而且目前不接收外部 PR，这些补丁需要自己维护。

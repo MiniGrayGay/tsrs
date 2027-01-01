@@ -1,10 +1,13 @@
 # OpenWrt / ImmortalWrt package for tsrsd (prebuilt static binary).
 #
-# Put this directory under package/ (or a local feed), run `make menuconfig`
-# (Network -> VPN -> tsrsd) and build. The binary is a fully static musl build,
-# produced by ../../build.sh, one per target ARCH:
+# Run ../../build.sh for the target first, then put this directory under package/ (or a local
+# feed), run `make menuconfig` (Network -> VPN -> tsrsd) and build. The binary is a fully static
+# musl build, one per target ARCH (not kept in git):
 #   prebuilt/tsrsd-aarch64   (filogic: MT7986, MT7988, ...; linked with --fix-cortex-a53-843419)
 #   prebuilt/tsrsd-x86_64    (x86/64)
+# build.sh marks the binary with this Makefile's release ("tsrsd-release:0.1.0-rN", see
+# tsrsd --version); the build stops if prebuilt/ holds a binary of another release. So after
+# changing PKG_RELEASE, run build.sh again.
 # prebuilt/tsrsd-arm is the build for the Android head unit: it needs a Cortex-A9 with NEON and
 # doesn't know the options this package's init script passes, so there is no arm package.
 
@@ -12,7 +15,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=tsrsd
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=11
+PKG_RELEASE:=12
 PKG_LICENSE:=BSD-3-Clause
 PKG_LICENSE_FILES:=LICENSE
 
@@ -46,6 +49,9 @@ define Package/tsrsd/postinst
 endef
 
 define Build/Compile
+	@grep -qF "tsrsd-release:$(PKG_VERSION)-r$(PKG_RELEASE)" ./prebuilt/tsrsd-$(ARCH) 2>/dev/null || { \
+		echo "prebuilt/tsrsd-$(ARCH) is missing or isn't the $(PKG_VERSION)-r$(PKG_RELEASE) build: run build.sh $(ARCH) in the tsrs repository" >&2; \
+		exit 1; }
 endef
 
 define Package/tsrsd/install

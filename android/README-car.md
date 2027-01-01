@@ -1,6 +1,6 @@
 # tsrsd 车机（GS5，Android 4.4.2 / kernel 3.0.35 / i.MX6）
 
-程序：`../openwrt/tsrsd/prebuilt/tsrsd-arm`，用 `../build.sh arm` 生成。
+程序：`../openwrt/tsrsd/prebuilt/tsrsd-arm`，用 `../build.sh arm` 生成（不在 git 里）。
 
 - 格式：ARMv7 EABI5 hard-float，musl 完全静态链接，不加载 `/system/lib` 里的任何库。所以 NDK 的 softfp 调用约定对它没有影响；只要 CPU 支持 VFPv3 就能跑。
 - 编译参数：`-C target-cpu=cortex-a9`。

@@ -15,6 +15,11 @@ WORK=${WORK:-/var/tmp/tsrs-src}
 TARGET_DIR=${CARGO_TARGET_DIR:-/var/tmp/tsrs-build-pkg}
 BASE=ba4cd06       # tailscale-rs main, 2026-12-03
 ARCHES=${*:-aarch64}
+# The package release the binary is built for. It ends up in the binary as "tsrsd-release:<release>"
+# (tsrsd --version), and pack-common.sh and openwrt/tsrsd/Makefile refuse a binary of another one.
+mk=$HERE/openwrt/tsrsd/Makefile
+TSRSD_RELEASE=$(sed -n 's/^PKG_VERSION:=//p' "$mk")-r$(sed -n 's/^PKG_RELEASE:=//p' "$mk")
+export TSRSD_RELEASE
 
 # prepare_tree VARIANT: source tree $WORK/VARIANT with patches/common + patches/VARIANT applied.
 prepare_tree() {
@@ -82,6 +87,7 @@ for arch in $ARCHES; do
       CARGO_PROFILE_RELEASE_OPT_LEVEL=$opt CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
       CARGO_PROFILE_RELEASE_PANIC=unwind CARGO_TARGET_DIR="$TARGET_DIR" \
       cargo build -q --release --target "$rt" -p tsrsd
+  grep -qF "tsrsd-release:$TSRSD_RELEASE" "$TARGET_DIR/$rt/release/tsrsd" || { echo "no release mark in the binary" >&2; exit 1; }
   install -m755 "$TARGET_DIR/$rt/release/tsrsd" "$HERE/openwrt/tsrsd/prebuilt/tsrsd-$arch"
   ls -l "$HERE/openwrt/tsrsd/prebuilt/tsrsd-$arch"
 done

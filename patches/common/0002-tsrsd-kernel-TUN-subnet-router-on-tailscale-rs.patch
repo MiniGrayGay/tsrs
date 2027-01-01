@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e22c2f32881a7b253349d53247b132f6972c74a0 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Tue, 29 Dec 2026 05:15:18 +0000
-Subject: [PATCH] tsrsd: kernel-TUN subnet router on tailscale-rs
+Subject: [PATCH 2/8] tsrsd: kernel-TUN subnet router on tailscale-rs
 
 The tsrsd daemon and what the library lacked for it. (Merges the former patches 0002-0004, 0007
 and 0008.)
@@ -9,7 +9,10 @@ and 0008.)
 tsrsd: TUN via ioctl, tailnet routes in table 52 behind policy rules like tailscaled's, peer
 subnet routes synced to the kernel.
 - --table main: routes in the main table without policy rules.
-- Peer routes that overlap a directly connected subnet are skipped.
+- Peer routes that overlap a directly connected subnet are skipped. With the policy rules (not
+  --table main) a local host address (/32, /128) doesn't count: it has no route in the main table,
+  so it can't be shadowed (r12; before, a 192.168.1.254/32 blocked a peer's 192.168.1.0/24).
+  Skipped routes are logged at INFO once, with the local subnet and interface.
 - --threads N (tokio multi-thread runtime, default 1). Lab (x86): 1 thread 1357/1546 Mbit/s at
   78-87% of a core; 4 threads 1905/1812 Mbit/s at 133-159%; +0.2-0.4 MB RSS per extra worker.
   Crypto stays in the single dataplane actor, so the gain is limited and CPU per Mbit rises; keep 1
@@ -59,13 +62,13 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  crates/ts_runtime/Cargo.toml                  |   2 +-
  crates/ts_runtime/src/control_runner.rs       |  45 +-
  crates/ts_runtime/src/direct.rs               |   4 +-
- crates/ts_runtime/src/lib.rs                  |  99 ++++-
+ crates/ts_runtime/src/lib.rs                  |  99 +++-
  crates/ts_runtime/src/multiderp/uniderp.rs    |  19 +-
- crates/ts_runtime/src/peer_tracker.rs         |  25 ++
+ crates/ts_runtime/src/peer_tracker.rs         |  25 +
  crates/ts_runtime/src/stunner.rs              |   3 +
- crates/ts_runtime/tests/kameo_forward.rs      |  82 ++++
+ crates/ts_runtime/tests/kameo_forward.rs      |  82 +++
  crates/tsrsd/Cargo.toml                       |  17 +
- crates/tsrsd/src/main.rs                      | 403 ++++++++++++++++++
+ crates/tsrsd/src/main.rs                      | 479 ++++++++++++++++++
  crates/tsrsd/src/tun.rs                       | 118 +++++
  crates/utils/ts_http_util/Cargo.toml          |   1 +
  crates/utils/ts_http_util/src/lib.rs          |   2 +-
@@ -75,7 +78,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  crates/utils/ts_util/src/sockmark.rs          |  71 +++
  src/config/mod.rs                             |  18 +
  src/lib.rs                                    |  69 +++
- 30 files changed, 1059 insertions(+), 39 deletions(-)
+ 30 files changed, 1135 insertions(+), 39 deletions(-)
  create mode 100644 crates/ts_runtime/tests/kameo_forward.rs
  create mode 100644 crates/tsrsd/Cargo.toml
  create mode 100644 crates/tsrsd/src/main.rs
@@ -851,10 +854,10 @@ index 0000000..bc55cec
 +tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
 new file mode 100644
-index 0000000..4b17c66
+index 0000000..e59bdb0
 --- /dev/null
 +++ b/crates/tsrsd/src/main.rs
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,479 @@
 +//! `tsrsd`: prototype Tailscale subnet router daemon on top of tailscale-rs.
 +//!
 +//! Kernel TUN data path: the tailnet's inbound traffic for this node (its own tailnet addresses
@@ -1169,25 +1172,42 @@ index 0000000..4b17c66
 +        let own = args.advertise.clone();
 +        let poll = Duration::from_secs(args.route_poll.max(1));
 +        let table = table.clone();
++        // With policy rules the main table is consulted first, so a local host address (/32,
++        // /128: no route in main, only in the local table) can't be shadowed by a peer subnet.
++        let policy = table != "main" && table != "254";
 +        Some(tokio::spawn(async move {
 +            let mut installed: BTreeSet<IpNet> = BTreeSet::new();
++            let mut skipped_before: Vec<Skipped> = vec![];
 +            loop {
 +                match dev.peer_subnet_routes().await {
 +                    Ok(list) => {
++                        let local = local_addrs();
++                        let mut skipped: Vec<Skipped> = vec![];
 +                        let want: BTreeSet<IpNet> = list
 +                            .into_iter()
 +                            .filter(|r| !is_tailnet_range(r))
-+                            .filter(|r| !own.iter().any(|o| o.contains(r) || r.contains(o)))
 +                            // Never shadow a subnet that's directly connected here.
-+                            .filter(|r| {
-+                                let local = local_subnets();
-+                                let clash = local.iter().any(|l| l.contains(r) || r.contains(l));
-+                                if clash {
-+                                    tracing::debug!(route = %r, "skipping peer route overlapping a local subnet");
++                            .filter(|r| match route_conflict(r, &own, &local, policy) {
++                                Some(s) => {
++                                    skipped.push(s);
++                                    false
 +                                }
-+                                !clash
++                                None => true,
 +                            })
 +                            .collect();
++                        skipped.sort();
++                        skipped.dedup();
++                        if skipped != skipped_before {
++                            for s in skipped.iter().filter(|s| !skipped_before.contains(s)) {
++                                tracing::info!(
++                                    route = %s.route,
++                                    overlaps = %s.overlaps,
++                                    dev = s.dev.as_deref().unwrap_or("(advertised by this node)"),
++                                    "not installing peer route: it overlaps a local subnet"
++                                );
++                            }
++                            skipped_before = skipped.clone();
++                        }
 +
 +                        for r in want.difference(&installed) {
 +                            tracing::info!(route = %r, "adding peer route");
@@ -1228,25 +1248,51 @@ index 0000000..4b17c66
 +    Ok(())
 +}
 +
-+/// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
-+fn local_subnets() -> Vec<IpNet> {
++/// A peer route that isn't installed, and why: it overlaps `overlaps`, a subnet on local
++/// interface `dev` (`None`: a subnet this node advertises itself).
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
++struct Skipped {
++    route: IpNet,
++    overlaps: IpNet,
++    dev: Option<String>,
++}
++
++/// Whether peer route `r` must not be installed. `policy`: tailnet routes live in their own table
++/// behind the policy rules (not `--table main`).
++fn route_conflict(r: &IpNet, own: &[IpNet], local: &[(IpNet, String)], policy: bool) -> Option<Skipped> {
++    if let Some(o) = own.iter().find(|o| o.contains(r) || r.contains(*o)) {
++        return Some(Skipped { route: *r, overlaps: *o, dev: None });
++    }
++    local
++        .iter()
++        // A host address has no route in the main table (only in the local table, which the
++        // kernel consults first), so it takes nothing away from a tailnet route in its own table.
++        .filter(|(l, _)| !(policy && l.prefix_len() == l.max_prefix_len()))
++        .find(|(l, _)| l.contains(r) || r.contains(l))
++        .map(|(l, d)| Skipped { route: *r, overlaps: *l, dev: Some(d.clone()) })
++}
++
++/// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet), with
++/// the interface each one is on.
++fn local_addrs() -> Vec<(IpNet, String)> {
 +    let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
 +        return vec![];
 +    };
 +    String::from_utf8_lossy(&out.stdout)
 +        .lines()
 +        .filter_map(|l| {
++            // "2: eth0    inet 192.0.2.1/24 brd ... scope global eth0\ ..."
 +            let mut it = l.split_whitespace();
++            let dev = it.nth(1)?.split('@').next()?.to_owned();
 +            while let Some(tok) = it.next() {
 +                if tok == "inet" || tok == "inet6" {
-+                    return it.next()?.parse::<IpNet>().ok();
++                    return Some((it.next()?.parse::<IpNet>().ok()?.trunc(), dev));
 +                }
 +            }
 +            None
 +        })
-+        .map(|n| n.trunc())
-+        .filter(|n| !n.addr().is_loopback() && !is_tailnet_range(n) && n.prefix_len() > 0)
-+        .filter(|n| !matches!(n, IpNet::V6(v6) if v6.addr().is_unicast_link_local()))
++        .filter(|(n, _)| !n.addr().is_loopback() && !is_tailnet_range(n) && n.prefix_len() > 0)
++        .filter(|(n, _)| !matches!(n, IpNet::V6(v6) if v6.addr().is_unicast_link_local()))
 +        .collect()
 +}
 +
@@ -1256,6 +1302,39 @@ index 0000000..4b17c66
 +    match r.addr() {
 +        IpAddr::V4(_) => cgnat.contains(r),
 +        IpAddr::V6(_) => ula.contains(r),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn net(s: &str) -> IpNet {
++        s.parse().unwrap()
++    }
++
++    #[test]
++    fn host_address_doesnt_block_peer_subnet_with_policy_rules() {
++        let local = vec![
++            (net("192.168.31.0/24"), "br-lan".to_owned()),
++            (net("192.168.1.254/32"), "eth1".to_owned()),
++            (net("2001:db8::5/128"), "wan".to_owned()),
++        ];
++        let own = vec![net("192.168.31.0/24")];
++        // Table 52: the /32 and /128 don't count.
++        assert_eq!(route_conflict(&net("192.168.1.0/24"), &own, &local, true), None);
++        assert_eq!(route_conflict(&net("2001:db8::/64"), &own, &local, true), None);
++        // --table main: as before.
++        let s = route_conflict(&net("192.168.1.0/24"), &own, &local, false).unwrap();
++        assert_eq!((s.overlaps, s.dev.as_deref()), (net("192.168.1.254/32"), Some("eth1")));
++        // Real subnets still block, in both modes.
++        for policy in [true, false] {
++            let s = route_conflict(&net("192.168.31.0/25"), &[], &local, policy).unwrap();
++            assert_eq!((s.overlaps, s.dev.as_deref()), (net("192.168.31.0/24"), Some("br-lan")));
++            let s = route_conflict(&net("192.168.0.0/16"), &own, &local, policy).unwrap();
++            assert_eq!((s.overlaps, s.dev), (net("192.168.31.0/24"), None));
++        }
++        assert_eq!(route_conflict(&net("10.216.0.0/21"), &own, &local, true), None);
 +    }
 +}
 diff --git a/crates/tsrsd/src/tun.rs b/crates/tsrsd/src/tun.rs

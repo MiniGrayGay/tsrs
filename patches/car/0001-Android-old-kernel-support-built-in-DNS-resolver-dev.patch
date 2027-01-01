@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 0f8b6246097f7af09d7d822e5430391912fa129e Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Tue, 29 Dec 2026 05:17:49 +0000
 Subject: [PATCH] Android/old-kernel support: built-in DNS resolver, /dev/tun,
@@ -42,10 +42,10 @@ index 511a89c..d45a108 100644
              let Some(addr) = addr else {
                  continue;
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index da9a983..f959daf 100644
+index 4c45287..ba3b33f 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
-@@ -39,6 +39,10 @@ usage: tsrsd --state FILE [options]
+@@ -40,6 +40,10 @@ usage: tsrsd --state FILE [options]
    --advertise-routes CIDRS  comma-separated subnets to advertise
    --accept-routes           install kernel routes for subnets advertised by peers
    --route-poll SECS         how often to resync peer routes (default: 5)
@@ -56,7 +56,7 @@ index da9a983..f959daf 100644
    --threads N               tokio worker threads: 1 = single-threaded (default), 0 = one per CPU
    --no-keepalive            don't keep idle paths to subnet-router peers warm (default: keep)
    --port N                  UDP port for direct connections, IPv4 and IPv6 (default: 41641,
-@@ -66,6 +70,9 @@ struct Args {
+@@ -67,6 +71,9 @@ struct Args {
      table: String,
      fwmark: u32,
      keepalive: bool,
@@ -66,7 +66,7 @@ index da9a983..f959daf 100644
      threads: usize,
      port: u16,
  }
-@@ -87,6 +94,9 @@ fn parse_args() -> Result<Args, String> {
+@@ -88,6 +95,9 @@ fn parse_args() -> Result<Args, String> {
          table: "52".into(),
          fwmark: 0x80000,
          keepalive: true,
@@ -76,7 +76,7 @@ index da9a983..f959daf 100644
          threads: 1,
          port: 41641,
      };
-@@ -122,6 +132,13 @@ fn parse_args() -> Result<Args, String> {
+@@ -123,6 +133,13 @@ fn parse_args() -> Result<Args, String> {
                  a.table = t;
              }
              "--no-keepalive" => a.keepalive = false,
@@ -90,7 +90,7 @@ index da9a983..f959daf 100644
              "--port" => a.port = val("--port")?.parse().map_err(|e| format!("--port: {e}"))?,
              "--threads" => a.threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
              "--fwmark" => {
-@@ -137,15 +154,21 @@ fn parse_args() -> Result<Args, String> {
+@@ -138,15 +155,21 @@ fn parse_args() -> Result<Args, String> {
          }
      }
  
@@ -114,7 +114,7 @@ index da9a983..f959daf 100644
          Ok(o) if o.status.success() => true,
          Ok(o) => {
              tracing::warn!(cmd = ?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "ip failed");
-@@ -160,10 +183,15 @@ fn ip(args: &[&str]) -> bool {
+@@ -161,10 +184,15 @@ fn ip(args: &[&str]) -> bool {
  
  /// Policy rules (same priorities as tailscaled): consult `main` first but ignore its default
  /// route, then the tailnet table. Connected/LAN routes therefore always beat tailnet routes.
@@ -132,7 +132,7 @@ index da9a983..f959daf 100644
      let op = if add { "add" } else { "del" };
      let mark = format!("{fwmark:#x}/0xff0000");
      for fam in ["-4", "-6"] {
-@@ -174,17 +202,83 @@ fn rules(add: bool, table: &str, fwmark: u32) {
+@@ -175,17 +203,83 @@ fn rules(add: bool, table: &str, fwmark: u32) {
              }
          }
          if fwmark != 0 {
@@ -172,7 +172,7 @@ index da9a983..f959daf 100644
 +/// Keep `throw <local subnet>` routes in the tailnet table so local/LAN destinations fall through
 +/// to the main table even without the suppress_prefixlength rule.
 +fn sync_throw_routes(table: &str, installed: &mut BTreeSet<IpNet>) {
-+    let want: BTreeSet<IpNet> = local_subnets().into_iter().collect();
++    let want: BTreeSet<IpNet> = local_addrs().into_iter().map(|(n, _)| n).collect();
 +    for r in want.difference(installed) {
 +        tracing::debug!(route = %r, "adding throw route");
 +        ip_quiet(&[family(r), "route", "replace", "throw", &r.to_string(), "table", table]);
@@ -220,7 +220,7 @@ index da9a983..f959daf 100644
          .args(args)
          .output()
          .map(|o| o.status.success())
-@@ -243,6 +337,19 @@ fn main() {
+@@ -256,6 +350,19 @@ fn main() {
  
  async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      ts_util::sockmark::set_socket_mark(args.fwmark);
@@ -240,7 +240,7 @@ index da9a983..f959daf 100644
      // A new identity (no state yet) isn't registered until its login completes.
      if std::fs::metadata(&args.state).map_or(true, |m| m.len() == 0) {
          status::mark_registered(&args.state, None);
-@@ -329,10 +436,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -342,10 +449,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
      let mtu = args.mtu.to_string();
  
      ip(&["link", "set", "dev", &ifname, "mtu", &mtu, "up"]);
@@ -255,7 +255,7 @@ index da9a983..f959daf 100644
      ip(&["-4", "route", "replace", "100.64.0.0/10", "dev", &ifname, "table", &table]);
      ip(&["-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", &ifname, "table", &table]);
  
-@@ -375,8 +483,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+@@ -388,8 +496,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          tracing::error!("raw packet stream ended");
      });
  
@@ -267,10 +267,10 @@ index da9a983..f959daf 100644
          let dev = dev.clone();
          let ifname = ifname.clone();
          let own = args.advertise.clone();
-@@ -385,7 +494,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-         let reporter = reporter.clone();
+@@ -402,7 +511,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
          Some(tokio::spawn(async move {
              let mut installed: BTreeSet<IpNet> = BTreeSet::new();
+             let mut skipped_before: Vec<Skipped> = vec![];
 +            let mut throws: BTreeSet<IpNet> = BTreeSet::new();
              loop {
 +                if need_throw {
@@ -282,11 +282,11 @@ index da9a983..f959daf 100644
 +                }
                  match dev.peer_subnet_routes().await {
                      Ok(list) => {
-                         let want: BTreeSet<IpNet> = list
-@@ -634,7 +751,7 @@ async fn watch_auth(dev: Arc<Device>, rep: Reporter, advertise: Vec<IpNet>, stat
- 
- /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet).
- fn local_subnets() -> Vec<IpNet> {
+                         let local = local_addrs();
+@@ -697,7 +814,7 @@ fn route_conflict(r: &IpNet, own: &[IpNet], local: &[(IpNet, String)], policy: b
+ /// Subnets of addresses configured on local interfaces (excluding loopback and the tailnet), with
+ /// the interface each one is on.
+ fn local_addrs() -> Vec<(IpNet, String)> {
 -    let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
 +    let Ok(out) = ip_cmd().args(["-o", "addr", "show"]).output() else {
          return vec![];

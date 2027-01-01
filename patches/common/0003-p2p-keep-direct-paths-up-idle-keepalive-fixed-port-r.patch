@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e64bab30b16c57328c1bfdaa7ad02b694f7f0335 Mon Sep 17 00:00:00 2001
 From: tsrsd <tsrsd@localhost>
 Date: Tue, 29 Dec 2026 05:15:18 +0000
-Subject: [PATCH] p2p: keep direct paths up (idle keepalive, fixed port,
+Subject: [PATCH 3/8] p2p: keep direct paths up (idle keepalive, fixed port,
  receive errors, re-STUN)
 
 Everything about finding and keeping direct connections. (Merges the former patches 0005 and
@@ -877,7 +877,7 @@ index 3bb0aba..511a89c 100644
      type Reply = ();
  
 diff --git a/crates/tsrsd/src/main.rs b/crates/tsrsd/src/main.rs
-index 4b17c66..172a8cc 100644
+index e59bdb0..86eab43 100644
 --- a/crates/tsrsd/src/main.rs
 +++ b/crates/tsrsd/src/main.rs
 @@ -35,6 +35,9 @@ usage: tsrsd --state FILE [options]

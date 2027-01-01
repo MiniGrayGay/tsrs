@@ -361,6 +361,7 @@ return view.extend({
 			return E([]);
 
 		var adv = d.advertised || [], approved = d.approved || [], peers = d.peer_routes || [];
+		var skipped = d.skipped_routes || [];
 		var advRows = adv.length ? adv.map(function(r) {
 			return E('div', {}, [ r, '  ', approved.indexOf(r) >= 0 ? badge(_('已批准'), GREEN) : badge(_('等待在控制台批准'), AMBER) ]);
 		}) : [ E('em', {}, [ _('无（在“设置”页添加）') ]) ];
@@ -372,7 +373,15 @@ return view.extend({
 				row(_('收到的对端子网'), peers.length
 					? E('pre', { 'style': 'margin:0;white-space:pre-wrap' }, [ peers.join('\n') ])
 					: E('em', {}, [ _('无') ]))
-			])
+			].concat(skipped.length ? [
+				// tsrsd 0.1.0-r12 and later: peer subnets it leaves out because they'd take over a local one.
+				row(_('没装上的对端子网'), skipped.map(function(k) {
+					var why = k.dev
+						? _('和本机 %s 上的 %s 重叠').format(k.dev, k.overlaps)
+						: _('和本节点发布的 %s 重叠').format(k.overlaps);
+					return E('div', {}, [ k.route, '  ', badge(_('已跳过'), AMBER), '  ', E('span', { 'class': 'cbi-value-description' }, [ why ]) ]);
+				}))
+			] : []))
 		]);
 	},
 
